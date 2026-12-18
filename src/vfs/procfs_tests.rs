@@ -2387,6 +2387,8 @@ fn process(group: usize, tid: usize, parent: Option<usize>, ppid: usize, state: 
         terminal_foreground: None,
         timers: alloc::vec::Vec::new(),
         minflt: 0,
+        majflt: 0,
+        cmajflt: 0,
         cminflt: 0,
         minflt_own: 0,
         // A quiet, exec'd, single-threaded process on a machine that draws

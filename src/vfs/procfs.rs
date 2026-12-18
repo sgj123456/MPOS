@@ -2514,6 +2514,13 @@ pub struct Process {
     /// See [`crate::sched::TaskSnapshot::minflt`] - `stat`'s field 10, the
     /// group's own minor faults.
     pub minflt: u64,
+    /// See [`crate::sched::TaskSnapshot::majflt`] - field 12, the group's own
+    /// major faults, the pages the machine had to read from a device
+    /// (`docs/BUGS.md` BUG-005).
+    pub majflt: u64,
+    /// See [`crate::sched::TaskSnapshot::cmajflt`] - field 13, the same count
+    /// for the children this group has collected.
+    pub cmajflt: u64,
     /// See [`crate::sched::TaskSnapshot::cminflt`] - field 11, the same count
     /// for the children this group has collected.
     pub cminflt: u64,
@@ -2986,15 +2993,20 @@ fn stat_fields(task: &Process, tid: usize, whole: bool) -> [alloc::borrow::Cow<'
             if whole { task.minflt } else { task.minflt_own }
         )), // minflt
         Cow::Owned(alloc::format!("{}", task.cminflt)), // cminflt
-        // majflt/cmajflt stay zero: a major fault is one the kernel answered by
-        // reading the device, and `MappedObject::frame_at` answers only "the
-        // frame is here". Splitting the two would be a guess, so the fields
-        // wait for a signal that says which arm brought the page in - the
-        // named gap §6.130 records. Linux's own `majflt` is zero on a machine
-        // with no swap and a warm page cache, so no fixture could tell a
-        // correct zero from this one either.
-        Cow::Borrowed("0"), // majflt
-        Cow::Borrowed("0"), // cmajflt
+        // majflt: a major fault is one the machine answered by reading a
+        // device, and the mapped object says so - `PageFetch::Frame` carries
+        // the `Fill` its `fill_cost` decided, and `finish_adopt` charges this
+        // book instead of the minor one (`docs/BUGS.md` BUG-005). Measured on
+        // 7.3.6 (`docs/notes/probes/probe-page-books.c`): the same page moves
+        // `majflt` on its first read after an eviction and `minflt` on the
+        // re-touch that follows, so the two are distinguishable facts and this
+        // column is the second one.
+        Cow::Owned(alloc::format!("{}", task.majflt)), // majflt
+        // cmajflt is the same fold for the major book: a reaped child's major
+        // faults accumulate at the reap beside its minor ones, measured
+        // (`docs/notes/probes/probe-cmajflt.c`: one cold read in a child moved
+        // its parent's `cmajflt` 0 -> 1).
+        Cow::Owned(alloc::format!("{}", task.cmajflt)), // cmajflt
         // utime/stime: the group's CPU for `/proc/<pid>/stat`, this thread's
         // for the `task/<tid>/` spelling - and always the group's children in
         // cutime/cstime, because the child totals live in the group.

@@ -389,7 +389,7 @@ pub(crate) fn populate_in(
             // every non-page alike.
             let index = ((offset + (page - vma.start)) / PAGE_SIZE) as u64;
             let frame = match object.page_at(index) {
-                crate::mm::vma::PageFetch::Frame(frame) => frame,
+                crate::mm::vma::PageFetch::Frame { frame, .. } => frame,
                 crate::mm::vma::PageFetch::BeyondEnd => return FaultAnswer::ObjectEnd,
                 crate::mm::vma::PageFetch::ReadFailed => return FaultAnswer::ReadFailed,
                 crate::mm::vma::PageFetch::Absent => return FaultAnswer::Refused,
@@ -441,19 +441,46 @@ pub(crate) fn populate_in(
     }
     mm.own(frame);
     if minor {
-        mm.charge_minor_fault();
-        // The thread half of the same fault: `/proc/<pid>/task/<tid>/stat`'s
-        // field 10 is the faulting thread's, while `/proc/<pid>/stat`'s is the
-        // group's (the r.c probe - one worker faulting 400
-        // pages left the leader filing 4525 of its own and the group 5401).
-        let faulting = t.cur();
-        if let Some(taker) = t.tasks[faulting.0].as_ref() {
-            taker
-                .minflt
-                .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        }
+        charge_fault(t, &mm, crate::mm::vma::Fill::Minor);
     }
     FaultAnswer::Resolved
+}
+
+/// Charge one fault to **both** books it belongs to: the group's and the
+/// faulting thread's.
+///
+/// Two books because Linux keeps two - `/proc/<pid>/stat` reports the group's
+/// count and `/proc/<pid>/task/<tid>/stat` the faulting thread's (the r.c
+/// probe: one worker faulting 400 pages left the leader its own 4525 and the
+/// group 5401). One function because the two halves are one event: a path that
+/// charges the group and forgets the thread makes the process spelling and the
+/// thread spelling disagree about a fault both of them saw, which is what the
+/// file-mapping arm did until this was factored out (`docs/BUGS.md` BUG-005).
+///
+/// `fill` is the cost the object reported: a page the block cache had to load
+/// is major, one it held is minor (`docs/notes/probes/probe-page-books.c`).
+fn charge_fault(t: &Table, mm: &Mm, fill: crate::mm::vma::Fill) {
+    use crate::mm::vma::Fill;
+    let faulting = t.cur();
+    let thread = t.tasks[faulting.0].as_ref();
+    match fill {
+        Fill::Major => {
+            mm.charge_major_fault();
+            if let Some(thread) = thread {
+                thread
+                    .majflt
+                    .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        Fill::Minor => {
+            mm.charge_minor_fault();
+            if let Some(thread) = thread {
+                thread
+                    .minflt
+                    .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
 }
 
 /// The `#PF` entry: resolve a fault on a lazily-mapped page, the way
@@ -498,7 +525,8 @@ pub fn resolve_anon_fault(virt: usize, write: bool) -> crate::hal::kernel::Fault
             page,
             frame,
             private,
-        } => adopt_claim(root, page, frame, private),
+            fill,
+        } => adopt_claim(root, page, frame, private, fill),
         // The object answered a fact about itself, and it is one the fault path
         // has to report rather than resolve: Linux raises `SIGBUS` here.
         Claim::BeyondEnd => crate::hal::kernel::FaultAnswer::ObjectEnd,
@@ -553,6 +581,7 @@ fn adopt_claim(
     page: usize,
     frame: usize,
     private: bool,
+    fill: crate::mm::vma::Fill,
 ) -> crate::hal::kernel::FaultAnswer {
     let frame = if private {
         match private_copy(frame) {
@@ -562,7 +591,7 @@ fn adopt_claim(
     } else {
         frame
     };
-    with_table(|t| adopt_claimed(t, root, page, frame))
+    with_table(|t| adopt_claimed(t, root, page, frame, fill))
 }
 
 /// What asking the mapped object for this page produced.
@@ -579,6 +608,11 @@ enum Claim {
         page: usize,
         frame: usize,
         private: bool,
+        /// What producing the frame cost: the fact `majflt` is built from
+        /// (`docs/BUGS.md` BUG-005). It travels with the frame so the adopt
+        /// step cannot lose it - the object answered it and nothing between
+        /// here and the book can re-derive it.
+        fill: crate::mm::vma::Fill,
     },
     /// The page lies wholly past the end of the object: Linux's `SIGBUS`.
     BeyondEnd,
@@ -633,10 +667,11 @@ fn claim_object_page(root: usize, virt: usize, write: bool, force: bool) -> Clai
     };
     // **Outside** the borrow: this is the call that may park.
     match object.page_at(index) {
-        crate::mm::vma::PageFetch::Frame(frame) => Claim::Frame {
+        crate::mm::vma::PageFetch::Frame { frame, fill } => Claim::Frame {
             page,
             frame,
             private,
+            fill,
         },
         crate::mm::vma::PageFetch::BeyondEnd => Claim::BeyondEnd,
         crate::mm::vma::PageFetch::ReadFailed => Claim::ReadFailed,
@@ -651,39 +686,67 @@ fn adopt_claimed(
     root: usize,
     page: usize,
     frame: usize,
+    fill: crate::mm::vma::Fill,
 ) -> crate::hal::kernel::FaultAnswer {
     use crate::hal::kernel::FaultAnswer;
-    let Some(owner) = owner_of_root(t, root) else {
-        crate::mm::free_frames(frame, 0);
-        return FaultAnswer::Refused;
+    let (mm, mapped) = {
+        let Some(owner) = owner_of_root(t, root) else {
+            crate::mm::free_frames(frame, 0);
+            return FaultAnswer::Refused;
+        };
+        let owner = t.space_owner(owner);
+        let Some(task) = t.tasks[owner.0].as_mut() else {
+            crate::mm::free_frames(frame, 0);
+            return FaultAnswer::Refused;
+        };
+        let mm = Arc::clone(&task.mm);
+        let Some(space) = task.space.as_mut() else {
+            crate::mm::free_frames(frame, 0);
+            return FaultAnswer::Refused;
+        };
+        let Some(vma) = mm.vma_at(page) else {
+            crate::mm::free_frames(frame, 0);
+            return FaultAnswer::Refused;
+        };
+        let mapped = space.try_map(Mapping {
+            virt: page,
+            phys: frame,
+            length: PAGE_SIZE,
+            flags: vma.prot,
+        });
+        (mm, mapped)
     };
-    let owner = t.space_owner(owner);
-    let Some(task) = t.tasks[owner.0].as_mut() else {
-        crate::mm::free_frames(frame, 0);
-        return FaultAnswer::Refused;
-    };
-    let mm = Arc::clone(&task.mm);
-    let Some(space) = task.space.as_mut() else {
-        crate::mm::free_frames(frame, 0);
-        return FaultAnswer::Refused;
-    };
-    let Some(vma) = mm.vma_at(page) else {
-        crate::mm::free_frames(frame, 0);
-        return FaultAnswer::Refused;
-    };
-    let mapped = space.try_map(Mapping {
-        virt: page,
-        phys: frame,
-        length: PAGE_SIZE,
-        flags: vma.prot,
-    });
-    finish_adopt(&mm, mapped, frame)
+    // The charge is applied **after** the borrow of the space is gone, and
+    // through the one helper that writes both books - see [`Adopted`].
+    let adopted = finish_adopt(&mm, mapped, frame, fill);
+    if let Some(fill) = adopted.charge {
+        charge_fault(t, &mm, fill);
+    }
+    adopted.answer
 }
 
-/// The decision after trying to map a frame a fault claimed: charge it to this
-/// group if the map landed, and decide what a fault whose page is already there
-/// means. `mapped` is `try_map`'s own answer, so the decision is a door a test
-/// can drive without building a whole task and address space
+/// What [`finish_adopt`] decided: the answer to give the faulting core, and
+/// whether the group owes a fault charge for it.
+///
+/// The two halves are separate values because they are written by different
+/// callers. The charge needs the **task table** (it goes to both books - the
+/// group's and the faulting thread's - which is [`charge_fault`]'s job), while
+/// the decision itself must stay driveable without one: the two `kunit` cases
+/// over it build an `Mm` and nothing else. Returning the decision rather than
+/// writing it keeps exactly one place that writes the books, so a future arm
+/// cannot charge the group and forget the thread the way the file-mapping arm
+/// did (`docs/BUGS.md` BUG-005).
+struct Adopted {
+    answer: crate::hal::kernel::FaultAnswer,
+    /// The cost the object reported, when this fault was actually serviced by
+    /// this task. `None` for the arms that are not this group's fault.
+    charge: Option<crate::mm::vma::Fill>,
+}
+
+/// The decision after trying to map a frame a fault claimed: answer for the
+/// mapped frame, and say whether the group owes a charge for it. `mapped` is
+/// `try_map`'s own answer, so the decision is a door a test can drive without
+/// building a whole task and address space
 /// ([`taken_page_returns_claimed_frame`] and its sibling drive two of the three
 /// arms).
 ///
@@ -707,11 +770,21 @@ fn finish_adopt(
     mm: &Mm,
     mapped: Result<(), crate::hal::MapError>,
     frame: usize,
-) -> crate::hal::kernel::FaultAnswer {
+    fill: crate::mm::vma::Fill,
+) -> Adopted {
     match mapped {
         Ok(()) => {
             mm.own(frame);
-            crate::hal::kernel::FaultAnswer::Resolved
+            // The cost the object reported, carried out as a *decision* rather
+            // than charged here: the book is written by [`charge_fault`], which
+            // needs the task table and writes **both** books (`docs/BUGS.md`
+            // BUG-005). This arm is the only one that charges - a page another
+            // core installed is not this group's fault, and it is answered
+            // without one below.
+            Adopted {
+                answer: crate::hal::kernel::FaultAnswer::Resolved,
+                charge: Some(fill),
+            }
         }
         // The machine had no frame for a page table this mapping needed. That is
         // the machine running out of memory, which the fault path answers the way
@@ -722,13 +795,23 @@ fn finish_adopt(
         // (`docs/notes/` §8.0).
         Err(crate::hal::MapError::NoFrame) => {
             crate::mm::free_frames(frame, 0);
-            crate::hal::kernel::FaultAnswer::OutOfMemory
+            Adopted {
+                answer: crate::hal::kernel::FaultAnswer::OutOfMemory,
+                charge: None,
+            }
         }
         // A page somebody else installed while this task was parked: the fault
-        // has been serviced, so the answer is `Resolved` (see above).
+        // has been serviced, so the answer is `Resolved` (see above). It carries
+        // **no** charge: the device read was the other task's, and counting it
+        // here would make this group's `majflt` a tally of I/O other work did
+        // while this one happened to be asleep (`taken_page_returns_claimed_frame`
+        // pins that).
         Err(crate::hal::MapError::PageTaken) => {
             crate::mm::free_frames(frame, 0);
-            crate::hal::kernel::FaultAnswer::Resolved
+            Adopted {
+                answer: crate::hal::kernel::FaultAnswer::Resolved,
+                charge: None,
+            }
         }
     }
 }
@@ -753,7 +836,11 @@ pub fn populate_user_page_at(root: usize, virt: usize, write: bool) -> bool {
             page,
             frame,
             private,
-        } => adopt_claim(root, page, frame, private) == crate::hal::kernel::FaultAnswer::Resolved,
+            fill,
+        } => {
+            adopt_claim(root, page, frame, private, fill)
+                == crate::hal::kernel::FaultAnswer::Resolved
+        }
         // `ObjectEnd` is folded into the refusal here, and it is the honest
         // fold: a kernel copy has no process to deliver a `SIGBUS` to, and
         // Linux's `process_vm_readv`/`/proc/<pid>/mem` answer `EFAULT` for a
@@ -781,7 +868,11 @@ pub fn populate_forced_page_at(root: usize, virt: usize, write: bool) -> bool {
             page,
             frame,
             private,
-        } => adopt_claim(root, page, frame, private) == crate::hal::kernel::FaultAnswer::Resolved,
+            fill,
+        } => {
+            adopt_claim(root, page, frame, private, fill)
+                == crate::hal::kernel::FaultAnswer::Resolved
+        }
         Claim::BeyondEnd | Claim::ReadFailed | Claim::Populate => {
             with_table(|t| populate_in(t, root, virt, write, true))
                 == crate::hal::kernel::FaultAnswer::Resolved
@@ -2541,18 +2632,33 @@ pub struct Mm {
     /// `ru_minflt`, one book behind both doors for `utime`'s reason - measured
     /// on Linux 7.2.14 (the o.c probe), `RUSAGE_SELF`'s
     /// `ru_minflt` and the leader's `stat` field 10 read the same number.
-    ///
-    /// The *major* half - a page the kernel had to read back from a device - is
-    /// a named gap, not an oversight: the frame installers cannot tell one from
-    /// the other. `MappedObject::frame_at` answers "here is the frame" and never
-    /// "and it cost an I/O", so a kernel that counted this path as major would
-    /// be guessing (`docs/notes/` §6.103's named gap, unchanged by §6.130).
     pub(crate) minflt: core::sync::atomic::AtomicU64,
+    /// The *major* half of the same book: a page the kernel had to read from a
+    /// device - `/proc/<pid>/stat`'s field 12 (`majflt`) and `getrusage`'s
+    /// `ru_majflt`.
+    ///
+    /// It was a named gap because the frame installers could not tell one from
+    /// the other: `MappedObject::frame_at` answered "here is the frame" and
+    /// never "and it cost an I/O". Since `docs/BUGS.md` BUG-005 the object
+    /// answers both facts at once - `PageFetch::Frame` carries a
+    /// [`crate::mm::vma::Fill`], the inode's `fill_cost` decides it from the
+    /// block cache's own answer, and `finish_adopt` charges this book instead
+    /// of [`Self::minflt`]. So a page the cache held is minor and one it had to
+    /// load is major, which is the distinction the host measured
+    /// (`docs/notes/probes/probe-page-books.c`: the same page, one evicted read
+    /// is major, the re-touch that follows is minor).
+    pub(crate) majflt: core::sync::atomic::AtomicU64,
     /// These for this process's *reaped* children, folded in by
     /// [`Mm::absorb_child_faults`] at the reap - Linux's `cminflt`, which is
     /// `/proc/<pid>/stat`'s field 11 and `getrusage(RUSAGE_CHILDREN)`'s
     /// `ru_minflt`.
     pub(crate) cminflt: core::sync::atomic::AtomicU64,
+    /// The same fold for the **major** book - Linux's `cmajflt`, `stat`'s
+    /// field 13 and `ru_majflt`'s `RUSAGE_CHILDREN` half. It is a real counter
+    /// because the fold is Linux's own behaviour, measured: a child that read
+    /// one cold file page moved the parent's `cmajflt` `0 -> 1` at the reap
+    /// (`docs/notes/probes/probe-cmajflt.c`).
+    pub(crate) cmajflt: core::sync::atomic::AtomicU64,
     /// The group's `/proc/<pid>/io` byte and call counters, folded the way
     /// `RUSAGE_SELF` folds the threads' CPU: a process's `rchar` is its
     /// threads' sum, and `/proc/<pid>/task/<tid>/io` is that one thread's.
@@ -2766,7 +2872,9 @@ impl Mm {
             cnvcsw: core::sync::atomic::AtomicU64::new(0),
             cnivcsw: core::sync::atomic::AtomicU64::new(0),
             minflt: core::sync::atomic::AtomicU64::new(0),
+            majflt: core::sync::atomic::AtomicU64::new(0),
             cminflt: core::sync::atomic::AtomicU64::new(0),
+            cmajflt: core::sync::atomic::AtomicU64::new(0),
             rchar: core::sync::atomic::AtomicU64::new(0),
             wchar: core::sync::atomic::AtomicU64::new(0),
             syscr: core::sync::atomic::AtomicU64::new(0),
@@ -3818,6 +3926,24 @@ impl Mm {
             .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Charge one fault to the *major* book - a page this group's fault made
+    /// the machine read from a device.
+    ///
+    /// The callers are the ones that know, which is the point: `finish_adopt`
+    /// charges it from the [`crate::mm::vma::Fill`] the mapped object reported,
+    /// and no other path charges this book because no other path can tell a
+    /// device read from a memory copy (`docs/BUGS.md` BUG-005).
+    pub(crate) fn charge_major_fault(&self) {
+        self.majflt
+            .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// This group's own major faults - `/proc`'s field 12 and `RUSAGE_SELF`'s
+    /// `ru_majflt`, one book behind both doors.
+    pub(crate) fn major_faults_own(&self) -> u64 {
+        self.majflt.load(core::sync::atomic::Ordering::Relaxed)
+    }
+
     /// This group's own minor faults, no children folded in - `/proc`'s field
     /// 10 and `RUSAGE_SELF`'s `ru_minflt` both read this one, and a faulting
     /// process is the only way to tell it from a literal zero
@@ -3847,6 +3973,39 @@ impl Mm {
     pub(crate) fn absorb_child_faults(&self, child_minor: u64) {
         self.cminflt
             .fetch_add(child_minor, core::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// This group's own **minor and major** faults plus its reaped children's -
+    /// what `wait`'s `struct rusage` reports, in one read.
+    ///
+    /// The pair is one value because the reap fold takes both books in one
+    /// pass: measured on 7.3.6, a child that took one major fault moved its
+    /// parent's `cmajflt` from 0 to 1 (`docs/notes/probes/probe-cmajflt.c`),
+    /// so a kernel that folded only the minor half would report a child's
+    /// device reads as zero. Reading them separately here would be two looks
+    /// at one subject.
+    pub(crate) fn faults_both(&self) -> (u64, u64) {
+        (self.minor_faults_both(), self.major_faults_both())
+    }
+
+    /// This group's own major faults **plus its reaped children's** -
+    /// `cmajflt`'s own half, the pair of [`Self::minor_faults_both`].
+    pub(crate) fn major_faults_both(&self) -> u64 {
+        self.majflt
+            .load(core::sync::atomic::Ordering::Relaxed)
+            .saturating_add(self.cmajflt.load(core::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// Fold a reaped child's **major** faults into this process's child
+    /// total - `cmajflt`, the same fold [`Self::absorb_child_faults`] does for
+    /// the minor book.
+    ///
+    /// Measured on 7.3.6 (`docs/notes/probes/probe-cmajflt.c`): a child that
+    /// read one cold file page moved the parent's `cmajflt` `0 -> 1` on the
+    /// reap, so the fold is Linux's behaviour and not a convenience.
+    pub(crate) fn absorb_child_major_faults(&self, child_major: u64) {
+        self.cmajflt
+            .fetch_add(child_major, core::sync::atomic::Ordering::Relaxed);
     }
 
     /// Whether this group has a reaped child's faults to fold into - the guard
@@ -3989,7 +4148,15 @@ pub fn taken_page_returns_claimed_frame() -> Result<(), alloc::string::String> {
     };
     // `Err(PageTaken)` is what `try_map` answers when another task installed the
     // page while this one was parked.
-    let answer = finish_adopt(&mm, Err(crate::hal::MapError::PageTaken), frame);
+    let minor_before = mm.minor_faults_own();
+    let major_before = mm.major_faults_own();
+    let adopted = finish_adopt(
+        &mm,
+        Err(crate::hal::MapError::PageTaken),
+        frame,
+        crate::mm::vma::Fill::Major,
+    );
+    let answer = adopted.answer;
     let after = mm::frame_stats().free;
     case_check!(
         answer == FaultAnswer::Resolved,
@@ -3998,6 +4165,22 @@ pub fn taken_page_returns_claimed_frame() -> Result<(), alloc::string::String> {
     case_check!(
         after == before,
         "the redundant claimed frame was not returned: {before} free before, {after} after"
+    );
+    // A page another task installed is **not** this group's fault, so neither
+    // book moves - the charge belongs to the arm that mapped the frame. That
+    // keeps `majflt` a count of this process's device reads rather than a count
+    // of device reads made while it happened to be running (`docs/BUGS.md`
+    // BUG-005).
+    case_check!(
+        adopted.charge.is_none(),
+        "a page somebody else installed was carried out as a charge of {:?}",
+        adopted.charge
+    );
+    case_check!(
+        mm.major_faults_own() == major_before && mm.minor_faults_own() == minor_before,
+        "a page somebody else installed charged this group's fault books: major {major_before} -> {}, minor {minor_before} -> {}",
+        mm.major_faults_own(),
+        mm.minor_faults_own()
     );
     Ok(())
 }
@@ -4081,7 +4264,13 @@ pub fn a_missing_page_table_frame_ends_the_process() -> Result<(), alloc::string
     let Some(frame) = mm::alloc_user_frame() else {
         return Err("no frame available to run the missing-table-frame probe".into());
     };
-    let answer = finish_adopt(&mm, Err(crate::hal::MapError::NoFrame), frame);
+    let answer = finish_adopt(
+        &mm,
+        Err(crate::hal::MapError::NoFrame),
+        frame,
+        crate::mm::vma::Fill::Minor,
+    );
+    let answer = answer.answer;
     let after = mm::frame_stats().free;
     case_check!(
         answer == FaultAnswer::OutOfMemory,

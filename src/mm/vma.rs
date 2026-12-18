@@ -73,8 +73,10 @@ use crate::mm::vm::{MapFlags, PAGE_SIZE};
 /// Linux answers it: a fault is not a resize.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PageFetch {
-    /// The frame holding the page; the fault path can map it.
-    Frame(usize),
+    /// The frame holding the page, and what producing it cost - the two travel
+    /// together so a caller that takes the frame cannot lose the cost
+    /// (`docs/BUGS.md` BUG-005).
+    Frame { frame: usize, fill: Fill },
     /// The object has no page here and no opinion to give: the fault is the
     /// process's, and it ends as `SIGSEGV`.
     Absent,
@@ -139,6 +141,29 @@ pub fn classify_read<E>(result: Result<usize, E>) -> PageRead {
     }
 }
 
+/// What one `page_at` cost the machine, when the object can say.
+///
+/// The distinction `docs/BUGS.md` BUG-005 is about: Linux counts a page the
+/// kernel brought in from a device as a **major** fault and one it found
+/// already in memory as a **minor** one, and measured on 7.3.6 the same page
+/// moves `majflt` on its first read after an eviction and `minflt` on a
+/// re-touch afterwards (`docs/notes/probes/probe-page-books.c`). A `frame_at`
+/// that answers "the frame is here" cannot carry that - it is the same value
+/// for both - so an object that knows says it here, beside the frame it just
+/// produced.
+///
+/// The default is [`Fill::Minor`], and that direction is deliberate: a
+/// fill that never touches a device (an `Anon` page, a `memfd`, a System V
+/// segment, a DMA buffer) is minor on Linux too, so an object that does not
+/// override this keeps today's answer rather than inventing a major fault.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fill {
+    /// The page came from memory: a fresh frame, a copy, a zero page.
+    Minor,
+    /// The page cost a device read - the object fetched it from storage.
+    Major,
+}
+
 pub trait MappedObject {
     /// The frame holding the object's `index`-th page, or `None` if it has no
     /// such page - which is what makes a mapping of it grow lazily rather than
@@ -193,7 +218,10 @@ pub trait MappedObject {
     /// Same contract as [`frame_at`](Self::frame_at): the default calls it.
     fn page_at(&self, index: u64) -> PageFetch {
         match self.frame_at(index) {
-            Some(frame) => PageFetch::Frame(frame),
+            Some(frame) => PageFetch::Frame {
+                frame,
+                fill: Fill::Minor,
+            },
             None => PageFetch::Absent,
         }
     }

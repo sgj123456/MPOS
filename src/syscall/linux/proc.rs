@@ -1150,9 +1150,11 @@ fn write_rusage(
     wire[32..40].copy_from_slice(&maxrss_kb.to_le_bytes()); // ru_maxrss
     // The fault pair sits between `ru_maxrss` and the switch pair: Linux's
     // `struct rusage` puts `ru_minflt` at 64 and `ru_majflt` at 72 - two of the
-    // ten counters this kernel used to leave zero (the o.c probe reads both offsets back). `minflt` is a real counter now (§6.130);
-    // `majflt` stays zero and is the named gap that section records, because
-    // `MappedObject::frame_at` cannot say whether a page came from the device.
+    // ten counters this kernel used to leave zero (the o.c probe reads both
+    // offsets back). Both are real counters now: `majflt` is charged by
+    // `finish_adopt` from the `Fill` the mapped object answered, so a page the
+    // block cache had to load is a major fault and one it held is minor
+    // (`docs/BUGS.md` BUG-005).
     wire[64..72].copy_from_slice(&faults.0.to_le_bytes()); // ru_minflt
     wire[72..80].copy_from_slice(&faults.1.to_le_bytes()); // ru_majflt
     // Linux's `struct rusage` puts the two switch counters last:
@@ -7262,13 +7264,21 @@ pub(super) fn handle_getrusage(args: [usize; ARG_COUNT]) -> isize {
     // `CHILDREN` the group's child total the reap folded in. Measured on Linux
     // 7.2.14 (the o.c probe): `RUSAGE_SELF 5227`,
     // `RUSAGE_THREAD 4557`, `RUSAGE_CHILDREN 4281` - three different numbers
-    // for one field, which is what a constant cannot be. `ru_majflt` stays
-    // zero: see [`write_rusage`] and §6.130's named gap.
+    // for one field, which is what a constant cannot be.
     let (group_own, group_children, thread_own) = crate::sched::current_faults();
+    // `ru_majflt` is a real counter now (`docs/BUGS.md` BUG-005): the mapped
+    // object reports whether the fill read a device, so the two books are
+    // separate facts. The reap folds both, measured - one cold read in a
+    // child moved its parent's `cmajflt` 0 -> 1 (`probe-cmajflt.c`) - so
+    // `RUSAGE_CHILDREN` reports the folded major total, not a zero.
+    let current = crate::sched::current();
+    let own_major = crate::sched::major_faults_of(current).unwrap_or(0);
+    let both_major = crate::sched::major_faults_both_of(current).unwrap_or(0);
+    let child_major = both_major.saturating_sub(own_major);
     let faults = match who {
-        RUSAGE_THREAD => (thread_own, 0),
-        RUSAGE_CHILDREN => (group_children, 0),
-        _ => (group_own, 0),
+        RUSAGE_THREAD => (thread_own, own_major),
+        RUSAGE_CHILDREN => (group_children, child_major),
+        _ => (group_own, own_major),
     };
     write_rusage(usage, utime, stime, maxrss_kb, switches, faults, true).unwrap_or_default()
 }

@@ -3107,3 +3107,113 @@ statement about a promise that the reference host does not make either - so
 the tree was right and the row was the defect. The fix for that kind of row
 is a probe and a corrected sentence, not a feature: writing the feature would
 have made this kernel *diverge* from Linux while looking more complete.
+
+### §6.217's follow-up: a major fault needs a device, and the fixture has to prove it
+
+`BUG-005`'s pin (`t-stat-faults`) states the claim on the arm that can *fail* -
+a file on a filesystem with a device behind it - and the first two drafts of
+that fixture each measured the wrong thing, which is why the preconditions are
+asserted rather than assumed:
+
+* **A warm cache cannot produce a major fault.** The first draft faulted a page
+  this program had just written; the page was resident, the fill was a copy, and
+  the reference host counted a *minor* fault. The fixture now drops the page
+  with `POSIX_FADV_DONTNEED` and **proves** the drop with `mincore`, which is
+  the only caller-side way to ask "is this page resident now?" - and on a tmpfs
+  root the advice answers 0 and evicts nothing, which `mincore` reports as
+  resident and the fixture now reads as "the precondition did not hold".
+* **A ramfs/tmpfs root has no device.** The guest's first machine boots with a
+  ramfs as its root, so the only fault any file page of it can take is a
+  *minor* one; asserting a major fault there would fail a machine that is
+  right. The fixture asks the file's own `st_dev`: measured on a current host,
+  a tmpfs file answers `0:53` and a disk file `259:6`, and **major 0 is Linux's
+  spelling of "no device"**. A `/proc/mounts` search for `ramfs` was the first
+  attempt and answered `false` on the guest for a root that *is* a ramfs -
+  the mount line is the archive's `rootfs`, not the word the fixture looked
+  for.
+* **The reference host cannot prove the kernel.** A counterfactual that made
+  `fill_cost` answer `Minor` for every block left the host arm green, because
+  the host arm measures **Linux**, not this kernel - the claim is a statement
+  about the guest, and the counterfactual belongs there. Stated so a reader
+  does not mistake a green host line for a proof of the tree's own code.
+
+### What the guest measured, and what is still not covered
+
+On the x86_64 guest (ext4 root, a device behind it) the claim reads
+`majflt 0 -> 1, minflt +1`: one cold fill charged to the major book, the
+re-touch after it charged minor. The ramfs arm states the zero it supports
+(`no major fault without the preconditions`) rather than a claim about a
+device it does not have.
+
+Still not covered: a **page cache** (so a page of a *frame-backed* object -
+`memfd`, dma-buf, the framebuffer - has no device behind its fill and is
+always minor, which matches Linux because those objects live in memory too),
+and a ramfs root's own file pages, which are copied rather than fetched.
+
+### §6.218 BUG-005 closed: the fill cost travels with the frame, and the books are two
+
+**The mechanism.** `MappedObject::page_at` answered a bare frame, so the fault
+path could not tell a fill that took a device read from one that found the
+block in the cache - every fault was charged `minflt`, and `majflt`/`cmajflt`
+were two literals. The fix is a value at the seam rather than a guess at the
+charge: `PageFetch::Frame` now carries a `mm::vma::Fill` (`Minor`/`Major`),
+the **inode** decides it (`Inode::fill_cost`, answering the ext4 block cache's
+own `block_resident`), and `child_mm::finish_adopt` decides what it means.
+`Inode::fill_cost` is asked **before** the read, which is load-bearing: after
+it every block is resident by construction and the question would answer
+`Minor` for every page.
+
+**Two books, one charge.** `finish_adopt` returns an `Adopted { answer,
+charge }` rather than writing the books itself, because the charge belongs to
+**both** Linux books - the group's (`/proc/<pid>/stat` field 10/12) and the
+faulting thread's (`task/<tid>/stat`) - and the thread half needs the task
+table, which the decision must not (two `kunit` cases drive it with an `Mm`
+and nothing else). One `charge_fault(t, mm, fill)` writes both, so a path
+cannot charge the group and forget the thread: the file-mapping arm did
+exactly that in the first draft, and the guest's pre-existing control claim
+(`a one-thread process's two spellings are the same book`) read
+`Some(121) / Some(18)` to say so.
+
+**What the guest measured** (aarch64, the arm whose root has a device behind
+it - x86_64's sweep root is the ramfs archive):
+
+```text
+this program's own image came off a device, and its fills are major (Some(43))
+a fill the cache already holds is minor, and the major book does not move
+  (majflt Some(43) -> Some(43), minflt Some(305) -> Some(309), read true)
+fields 12 and 13 are numbers (Some(42), Some(1))
+RUSAGE_CHILDREN's ru_majflt is the same book as cmajflt (Some(1), Some(1))
+```
+
+The two counterfactuals were run on that arm and each reddens **exactly one**
+of the two claims, in opposite directions - which is what makes them a statement
+about `fill_cost` rather than about fault counting:
+
+```text
+fill_cost => Minor for every block:
+  FAIL: this program's own image came off a device, and its fills are major (Some(0))
+  ok:   a fill the cache already holds is minor ... (majflt 0 -> 0)
+
+fill_cost => Major for every block:
+  ok:   this program's own image came off a device, and its fills are major (Some(48))
+  FAIL: a fill the cache already holds is minor ... (majflt 48 -> 50)
+```
+
+**The fixture's premise had to change, and the reason is a divergence.** The
+first draft tried to *prove* a page cold with `POSIX_FADV_DONTNEED` plus
+`mincore`, the way the reference host allows. On this kernel that proof is
+vacuous: `mincore` answers the **mapping's page table**, not a file cache
+(there is none), so a never-touched file page reads "not resident"
+unconditionally. Measured on Linux 7.3.6 with `probe-mincore.c`: a fresh
+mapping of a *cached* file reads `vec=1`, after `DONTNEED` `0`, after a touch
+`1` again - Linux is answering the cache. So no caller here can prove a page
+cold, and the claim was restated as the two facts the machine supports: a
+fill the cache holds is minor, and this program's own image fills (nothing
+cached them) are major on a device-backed root. The divergence is
+`docs/BUGS.md` BUG-111.
+
+**Named remainder.** A page of a frame-backed object (`memfd`, dma-buf, the
+framebuffer) is always `Minor`, which matches Linux because those objects live
+in memory; a ramfs/tmpfs root can only produce minor faults, and the fixture
+states the zero that root supports instead of asserting a device it does not
+have.

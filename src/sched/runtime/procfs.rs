@@ -514,6 +514,22 @@ pub struct TaskSnapshot {
     /// pages moved it by two, six more by one - the kernel allocates in
     /// batches, so the *count* is the claim, not the per-page one).
     pub minflt: u64,
+    /// This group's **major** faults - `/proc/<pid>/stat`'s field 12, and the
+    /// group's own half of `getrusage`'s `ru_majflt`.
+    ///
+    /// A major fault is one the machine had to read from a device, and it is
+    /// the object that says so: `PageFetch::Frame` carries the
+    /// [`crate::mm::vma::Fill`] the inode's `fill_cost` decided, and
+    /// `finish_adopt` charges this book instead of the minor one
+    /// (`docs/BUGS.md` BUG-005). Measured on 7.3.6, the same page moves
+    /// `majflt` on its first read after an eviction and `minflt` on the re-touch
+    /// that follows (`docs/notes/probes/probe-page-books.c`).
+    pub majflt: u64,
+    /// The major faults of the children this group has collected - field 13,
+    /// `cmajflt`, `ru_majflt`'s `RUSAGE_CHILDREN` half. Folds at the reap
+    /// beside `cminflt`, measured: a child that read one cold file page moved
+    /// its parent's `cmajflt` `0 -> 1` (`docs/notes/probes/probe-cmajflt.c`).
+    pub cmajflt: u64,
     /// The minor faults of the children this group has collected - field 11,
     /// `cminflt`, `ru_minflt`'s `RUSAGE_CHILDREN` half. Folds at the reap
     /// (the l.c probe: a child reporting `minflt=99` moved the
@@ -1027,17 +1043,23 @@ pub(crate) fn snapshot_of(t: &Table, id: TaskId, task: &Task) -> TaskSnapshot {
         // empty list here while its file is absent, which `timer_lines` is what
         // decides (§6.137).
         timers: lines_of(task),
-        // Fields 10, 11 and 12 are faults: the group's own, the group's
-        // collected children, and this thread's own. Fields 12 and 13
-        // (`majflt`/`cmajflt`) stay zero and are the named gap `Mm::minflt`
-        // documents - `MappedObject::frame_at` answers "the frame is here" and
-        // not "this page needed the device", so splitting the two would be a
-        // guess (§6.130).
+        // Fields 10-13 are the fault books: the group's own minor, its own
+        // major, and the same two for the children this group has reaped. Both
+        // halves are real counters now - `PageFetch::Frame` carries the `Fill`
+        // the object decided, so a page the block cache had to load is
+        // distinguishable from one it held (`docs/BUGS.md` BUG-005), and the
+        // reap folds both books (a child's one major fault moved its parent's
+        // `cmajflt` 0 -> 1, `docs/notes/probes/probe-cmajflt.c`).
         minflt: task.mm.minor_faults_own(),
+        majflt: task.mm.major_faults_own(),
         cminflt: task
             .mm
             .minor_faults_both()
             .saturating_sub(task.mm.minor_faults_own()),
+        cmajflt: task
+            .mm
+            .major_faults_both()
+            .saturating_sub(task.mm.major_faults_own()),
         minflt_own: task.minflt.load(core::sync::atomic::Ordering::Relaxed),
         // Field 9 is a bitmask over facts this table already holds, so it is
         // built rather than stored: the fork bit is the register file `exec`

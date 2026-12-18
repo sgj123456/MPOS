@@ -280,7 +280,12 @@ impl Inode for Memfd {
             return crate::mm::vma::PageFetch::BeyondEnd;
         }
         match self.mmap_frame(index) {
-            Some(frame) => crate::mm::vma::PageFetch::Frame(frame),
+            // A `memfd`'s pages are memory: no device read, so the fault is
+            // minor on Linux too (`docs/BUGS.md` BUG-005).
+            Some(frame) => crate::mm::vma::PageFetch::Frame {
+                frame,
+                fill: crate::mm::vma::Fill::Minor,
+            },
             // A page inside the object that the frame allocator could not serve
             // is "something went wrong", not "the object ended".
             None => crate::mm::vma::PageFetch::Absent,

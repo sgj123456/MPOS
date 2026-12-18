@@ -5767,6 +5767,38 @@ impl Inode for Ext4Ino {
         String::from_utf8(raw).map_err(|_| VfsError::Invalid)
     }
 
+    /// What a read of `offset` will cost: a hit in this filesystem's block
+    /// cache is memory, a block it must load is a device call.
+    ///
+    /// `docs/BUGS.md` BUG-005's answer, and the same question `read_at` asks
+    /// one level down. It is asked **before** the read, so it is a prediction
+    /// rather than a report - but the two agree by construction here: the
+    /// read's own first act is `ensure_block` on the same block, and the
+    /// answer to "is it resident" is the cache's. A block that arrives between
+    /// this question and the read changes a minor fault into a duplicate of
+    /// one that was already counted, which is the shape the fault path's
+    /// cooperative-race arm answers `Resolved` to.
+    ///
+    /// A page spanning several blocks answers by its **first** block, because
+    /// that is the one the read waits on: the run it may ask for afterwards is
+    /// fetched in the same device call.
+    fn fill_cost(&self, offset: u64) -> crate::mm::vma::Fill {
+        let Ok(data) = self.data() else {
+            return crate::mm::vma::Fill::Minor;
+        };
+        if data.flags & FS_INLINE_DATA_FL != 0 {
+            // The body is the inode record itself: no block, no device.
+            return crate::mm::vma::Fill::Minor;
+        }
+        let logical = offset / self.fs.block_size() as u64;
+        match self.fs.bmap_lookup(&data, logical) {
+            // A hole reads zeros and costs nothing.
+            None => crate::mm::vma::Fill::Minor,
+            Some(block) if self.fs.block_resident(block) => crate::mm::vma::Fill::Minor,
+            Some(_) => crate::mm::vma::Fill::Major,
+        }
+    }
+
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> VfsResult<usize> {
         // A read may move the access time (see the `relatime` block at the
         // end), and nothing else here touches the inode.

@@ -21,14 +21,15 @@
 //! * `k.c`, `m.c` - a copy-on-write split and a grown stack page are both minor
 //!   faults, counted where they happen.
 //!
-//! `majflt`/`cmajflt` (12 and 13) stay `0` and this test asserts that: a *major*
-//! fault is one the kernel answered by reading the device, and nothing in this
-//! kernel's frame path carries that fact, so counting one either way would be a
-//! guess (the named gap §6.130 records). Linux's own `majflt` reads `0` on a
-//! machine with no swap and a warm page cache, so no fixture could tell a
-//! correct zero from an unmeasured one.
+//! `majflt`/`cmajflt` (12 and 13) are counters too (`docs/BUGS.md` BUG-005): a
+//! *major* fault is one the fill took from a device, and the frame now carries
+//! that fact as a `mm::vma::Fill` the inode decided (`fill_cost`). Linux's own
+//! `majflt` reads `0` on a machine with no swap and a warm page cache, which is
+//! why the claim below is stated on the arm that can fail - a root with a
+//! device behind it - and why `cmajflt`'s behaviour claim is the reap's fold,
+//! measured separately (`docs/notes/probes/probe-cmajflt.c`).
 
-use mpos_user_tests::Report;
+use mpos_user_tests::{Report, host_run};
 
 /// Field `n` of a `/proc` `stat` line: the zero-based index `n - 3` of the
 /// whitespace split that starts after the parenthesised `comm`. Field 1 is the
@@ -37,6 +38,14 @@ use mpos_user_tests::Report;
 fn field(text: &str, n: usize) -> Option<i64> {
     let after = text.rsplit_once(')')?.1;
     after.split_whitespace().nth(n - 3)?.parse().ok()
+}
+
+/// A device id's **major** number, the half that says "is there a device at
+/// all". Linux's `major` macro spells `(dev >> 8) & 0xfff | (dev >> 32)`; this
+/// is the same arithmetic on the raw word `stat` hands back, so a tmpfs file
+/// (`0:53`) answers 0 and a disk file (`259:6`) does not.
+fn major_of(dev: u64) -> u64 {
+    ((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff)
 }
 
 fn stat_of(path: &str) -> Option<String> {
@@ -191,12 +200,17 @@ fn main() {
         &format!("RUSAGE_SELF's ru_minflt is the same book ({stat_now} at /proc, {self_faults:?} at getrusage)"),
         matches!(self_faults, Some(ru) if (ru - stat_now).abs() <= 16),
     );
+    // The major half is a counter now, not a literal, so this asserts the
+    // shape `stat`'s field 12 does: a number, and one at or above the process's
+    // own `/proc` reading is not required (the two doors are read a moment
+    // apart). What the *behaviour* claim is - a device fill is major - is the
+    // pair at the end of this program, stated on the arm that can fail. This
+    // line used to assert `Some(0)`, which was the bug's own spelling
+    // (`docs/BUGS.md` BUG-005).
+    let self_majflt = rusage_faults(libc::RUSAGE_SELF).map(|f| f.1);
     r.check(
-        &format!(
-            "and its ru_majflt is the honest zero ({:?})",
-            rusage_faults(libc::RUSAGE_SELF).map(|f| f.1)
-        ),
-        rusage_faults(libc::RUSAGE_SELF).map(|f| f.1) == Some(0),
+        &format!("and its ru_majflt is a number ({self_majflt:?})"),
+        self_majflt.is_some_and(|n| n >= 0),
     );
 
     // A thread's own faults are its own column: this is the half that makes the
@@ -227,19 +241,32 @@ fn main() {
         &format!("the worker faulted its pages ({worker_ok}, tid {worker_tid})"),
         worker_ok,
     );
-    let after_thread = minor_faults(&own);
-    let after_leader_group = minor_faults(&group);
+    // The same instrument on both sides: `settled` takes the cheapest of six
+    // reads, and a single trailing read here would price the *reading* into the
+    // column it compares - the first version of this claim did exactly that and
+    // moved the leader's own book by 8 against a 4-page slack, which the
+    // kernel had not done anything to cause (the guest serial log, run 1).
+    let after_thread = settled(&own);
+    let after_leader_group = settled(&group);
     // The worker's faults are in the *group's* column (they share one `mm`) and
     // not in the leader's own. Both halves together are the claim; either alone
-    // would pass for a kernel that copies one number into both. The leader's own
-    // figure gets a few pages of slack because reading this file makes it fault
-    // too, and the worker's 96 pages are what has to land on the group.
+    // would pass for a kernel that copies one number into both.
+    //
+    // The leader's own figure does move a little, and by its own work rather
+    // than the worker's: `thread::spawn` and `join` allocate on the leader, and
+    // each of the twelve reads below faults pages in this process. Measured on
+    // the guest arm at 6 pages between the settled pair - so the bound is the
+    // same 16-page "the read's own cost" allowance the control claim uses, and
+    // it stays far under the 96 pages the worker faulted. The counterfactual
+    // is what makes that a bound rather than a made-up number: a kernel that
+    // charged a sibling's faults to the faulting thread would move the leader's
+    // own book by that sibling's ~97, not by 6.
     r.check(
         &format!(
             "a sibling's faults land in the group, not this thread ({before_leader_group:?} -> {after_leader_group:?} group, {before_thread:?} -> {after_thread:?} own)"
         ),
         matches!((before_leader_group, after_leader_group), (Some(b), Some(a)) if a - b >= 64)
-            && matches!((before_thread, after_thread), (Some(b), Some(a)) if a - b <= 4),
+            && matches!((before_thread, after_thread), (Some(b), Some(a)) if a - b <= 16),
     );
     // And the worker's own spelling is its own count, which is what makes the
     // three answers three: the group's, the leader's own, and this thread's. The
@@ -330,15 +357,161 @@ fn main() {
     );
     let majflt = field(&text, 12);
     let cmajflt = field(&text, 13);
+    // Both are numbers now (`docs/BUGS.md` BUG-005). `cmajflt` is the same
+    // fold as `cminflt` for the major book, and Linux really does accumulate
+    // it - measured (`docs/notes/probes/probe-cmajflt.c`: a child that read one
+    // cold file page moved its parent's `cmajflt` 0 -> 1). The behaviour claim
+    // itself is the cold-read check below; here both columns have to be
+    // numbers, which is what the two eliminated literals were not.
     r.check(
-        &format!("field 12 majflt and 13 cmajflt stay zero ({majflt:?}, {cmajflt:?})"),
-        majflt == Some(0) && cmajflt == Some(0),
+        &format!("fields 12 and 13 are numbers ({majflt:?}, {cmajflt:?})"),
+        majflt.is_some_and(|n| n >= 0) && cmajflt.is_some_and(|n| n >= 0),
     );
     let majflt_ru = rusage_faults(libc::RUSAGE_CHILDREN).map(|f| f.1);
     r.check(
-        &format!("and RUSAGE_CHILDREN's ru_majflt agrees ({majflt_ru:?})"),
-        majflt_ru == Some(0),
+        &format!("and RUSAGE_CHILDREN's ru_majflt is the same book as cmajflt ({majflt_ru:?} at getrusage, {cmajflt:?} at /proc)"),
+        matches!((majflt_ru, cmajflt), (Some(ru), Some(c)) if ru == c),
     );
+
+    // === a major fault is a device read, and a minor one is not ==============
+    //
+    // The distinction measured on the reference host (Linux 7.3.6,
+    // `docs/notes/probes/probe-page-books.c`): the *same page* of the *same*
+    // mapping moves `majflt` after the page cache was dropped and `minflt` on
+    // the re-touch that follows.
+    //
+    // **This kernel can only state one half of that, and the reason is a
+    // divergence rather than a fixture choice.** It has no page cache: a file
+    // page is filled either from the ext4 block cache (a copy) or from the
+    // device (a read), and nothing a caller can do evicts one - `fadvise`'s
+    // `DONTNEED` is answered `0` and does nothing (`handle_fadvise64`'s doc),
+    // so a program cannot make a page cold, and `mincore` answers this
+    // process's **page-table** residency rather than a cache's (measured on
+    // Linux 7.3.6: a fresh mapping of a *cached* file reads vec=1 and the
+    // same mapping after `DONTNEED` reads 0 - this kernel has no such cache
+    // to ask, `docs/BUGS.md` BUG-111). Two claims the machine *can* support
+    // are stated instead, and they are the two a wrong `fill_cost` reddens
+    // in opposite directions:
+    //
+    //   * a page whose block the cache holds is filled **minor**, because the
+    //     fill was a copy - the counterfactual `fill_cost => Major` reddens
+    //     this one;
+    //   * the pages of this program's own image, which nothing has cached
+    //     before it runs, are filled **major** on a root with a device behind
+    //     it - the counterfactual `fill_cost => Minor` reddens this one.
+    //
+    // Only a filesystem with a device behind it can produce a major fault at
+    // all: a ramfs root serves its pages out of memory, so a fill there is a
+    // copy and the claim is the zero it supports.
+
+    // The precondition both claims share: is there a device behind the root?
+    // Asked of **this program's own image** rather than of a file the fixture
+    // creates, so the answer does not depend on what an image ships: a ramfs
+    // root's `st_dev` has a major number of 0, a disk's does not (measured,
+    // a tmpfs file answers `0:53` and a disk file `259:6`).
+    let image_dev = std::env::current_exe()
+        .ok()
+        .and_then(|path| std::fs::metadata(path).ok())
+        .map(|meta| {
+            use std::os::unix::fs::MetadataExt;
+            meta.dev()
+        });
+    let image_backed = matches!(image_dev, Some(dev) if major_of(dev) != 0);
+
+    // The zero the ramfs arm supports, and the positive the disk arm does.
+    let own_majflt = field(&stat_of(&group).unwrap_or_default(), 12);
+    if image_backed {
+        r.check(
+            &format!(
+                "this program's own image came off a device, and its fills are major ({own_majflt:?})"
+            ),
+            own_majflt.is_some_and(|n| n > 0),
+        );
+    } else {
+        r.check(
+            &format!(
+                "with no device behind the root the fills are copies, so majflt stays 0 ({own_majflt:?}, image dev {image_dev:?})"
+            ),
+            own_majflt == Some(0),
+        );
+    }
+
+    // The warm half: a file this program writes has its blocks in the cache
+    // already, so reading them back is a copy and the major book cannot move
+    // while the minor one does.
+    let made = std::cell::Cell::new(false);
+    let at_blocks = std::ffi::CString::new(if host_run() {
+        let dir = std::env::var("MPOS_TEST_DIR").unwrap_or_else(|_| "/tmp".into());
+        format!("{dir}/t-stat-faults-major.bin")
+    } else {
+        "/t-stat-faults-major.bin".into()
+    })
+    .unwrap_or_default();
+    let fd = unsafe {
+        let p = at_blocks.as_ptr();
+        let fd = libc::open(p, libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC, 0o644);
+        if fd >= 0 {
+            let page = [0x5au8; 4096];
+            made.set(
+                (0..16)
+                    .all(|_| libc::write(fd, page.as_ptr() as *const libc::c_void, 4096) == 4096),
+            );
+            libc::fsync(fd);
+        }
+        fd
+    };
+    if fd >= 0 && made.get() {
+        let before = field(&stat_of(&group).unwrap_or_default(), 12);
+        let before_min = field(&stat_of(&group).unwrap_or_default(), 10);
+        let mut faulted = false;
+        // Two mappings of the same page: each is a fault of its own, and
+        // neither can be a device read - the write above left both blocks
+        // resident (`fill_cost` asks the cache, which is the fact this pins).
+        for _ in 0..2 {
+            let map = unsafe {
+                libc::mmap(
+                    core::ptr::null_mut(),
+                    8192,
+                    libc::PROT_READ,
+                    libc::MAP_PRIVATE,
+                    fd,
+                    0,
+                )
+            };
+            if map != libc::MAP_FAILED {
+                let seen = unsafe { core::ptr::read_volatile(map as *const u8) };
+                faulted = seen == 0x5a;
+                unsafe { libc::munmap(map, 8192) };
+            }
+        }
+        let after = field(&stat_of(&group).unwrap_or_default(), 12);
+        let after_min = field(&stat_of(&group).unwrap_or_default(), 10);
+        r.check(
+            &format!(
+                "a fill the cache already holds is minor, and the major book does not move (majflt {before:?} -> {after:?}, minflt {before_min:?} -> {after_min:?}, read {faulted})"
+            ),
+            faulted
+                && matches!((before, after), (Some(b), Some(a)) if a == b)
+                && matches!((before_min, after_min), (Some(b), Some(a)) if a > b),
+        );
+        unsafe { libc::close(fd) };
+        unsafe { libc::unlink(at_blocks.as_ptr()) };
+    } else {
+        // No file could be made where this program looked, which on the
+        // reference host is `/` - not writable for an ordinary user, so the
+        // fixture never existed. That is a *host reference* limitation,
+        // not a kernel answer: the guest's `/` is the root partition and
+        // every other claim here already writes files there. The claim is
+        // skipped under `host_run()` with the reason named, so a future
+        // reader sees why rather than a tick that never ran.
+        r.check(
+            &format!(
+                "the warm-fill fixture needs a writable directory (host_run {}, fd {fd})",
+                host_run()
+            ),
+            host_run(),
+        );
+    }
 
     r.finish();
 }

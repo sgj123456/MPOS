@@ -215,50 +215,50 @@ pub use runtime::{
     is_running, is_seized, is_stopped, itimer_now, itimer_snapshot, itimer_swap,
     kernel_lazy_accessible, last_syscall, leave_syscall, lift_count, listen_traced, listening,
     lock_current, lock_future, locked_advice_refused, locked_pages, locked_within,
-    madvise_dontneed, map_anon, map_anon_named, map_facts, map_facts_meta, map_frames,
-    mapped_pages, mapping_name_at, mapping_span_at, maxrss_of, may_inspect, may_mint_pid_ns,
-    may_signal, membarrier_registrations, minflt_of, mount_subject, move_eager_ranges,
-    move_user_page, munmap_user, name_user_range, named_process, named_thread, nice_ceiling_of,
-    nice_of, note_blk_counts, note_blk_mailbox, note_blk_wait, note_claim_registration,
-    note_claim_wake, note_claim_wake_result, note_ext4_scratch, note_fill_begin, note_fill_end,
-    note_fill_owner, note_run_begin, note_run_end, note_run_owner, note_syscall, ns_of,
-    oom_score_adj_of, out_of_memory, own_pid_number, page_present, page_present_in,
-    parent_group_of, parent_of, park_site, parks_of, pause, pending_record_of, personality_of,
-    pgid_of, pid_chain_of, pid_number_of, pid_numbers_of, pidfd_fd_table, pidfd_generation,
-    pidfd_group_alive, pidfd_identity, pidfd_live_member, pidfd_still_names, pidfd_task_alive,
-    poll_any_child_event, poll_child_event, populate_forced_page_at, populate_user_page_at,
-    preempt, preempt_at, prefault_clear_tid, prev_syscall, process_members, protect_user,
-    protect_user_range, raise_sigpipe, range_is_mapped, read_user, read_user_forced_of,
-    read_user_of, record_eager_range, register_membarrier, release_controlling_tty,
-    release_user_frames, reserve_description, reserve_split, reset_disposition, resident_pages,
-    resolve_anon_fault, resolve_cow_fault, resolve_pid, resolve_script, resolve_stack_growth,
-    restore_temporary_blocked, resume_traced, resume_traced_with, retime_wall_timers,
-    retired_slot_for_number, retired_status, rlimits_of, robust_head, robust_head_of, root_ns,
-    run_owner, run_seccomp_filters, runnable_count, running_fd, saved_auxv_of, seal_user_range,
-    send_signal, send_signal_every_process, send_signal_group, send_signal_group_checked,
-    send_signal_group_info, send_signal_info, send_signal_process, send_signal_process_info,
-    send_signal_tkill, session_of, session_of_tty, set_brk_base, set_child_subreaper,
-    set_clear_tid, set_current_blocked, set_current_comm, set_current_identity, set_current_rlimit,
-    set_current_tls, set_current_umask, set_cwd, set_cwd_path, set_ioprio, set_ipc_ns,
-    set_lock_future, set_locked, set_mnt_table, set_net_ns, set_nice, set_no_new_privs,
-    set_oom_score_adj, set_pdeathsig, set_pgid, set_robust_head, set_root, set_seccomp_filter,
-    set_seccomp_strict, set_signal_action, set_signal_alt_stack, set_temporary_blocked,
-    set_trace_options, set_tracer, setns_mnt, setns_pid, setns_time, setns_user, setns_uts,
-    shm_attachment_at, shm_attachment_count, signal_action, signal_alt_stack, sleep_ns,
-    sleep_ticks, sleep_until_process_cpu, sleep_until_wall, slot_tenant, snapshot, snapshots,
-    space_root_of, spawn, spawn_permanent, spawn_user, stack_trace_text, started, stop_of,
-    strongest_ioprio, switches_of, syscall_frame_of, take_child_event, take_continued_report,
-    take_deliverable_siginfo, take_deliverable_signal, take_exit_code, take_fatal_signal,
-    take_mmap_range, take_pending_event, take_signal_in_set, take_stop_report, take_vmas,
-    task_alive, task_count, task_state, task_wait, thread_group_has_siblings, thread_group_of,
-    thread_snapshots, time_offsets, timer_alloc, timer_arm, timer_lines, timer_overrun,
-    timer_remove, timer_state, tls_of, trace_options, trace_syscall, tracer_of, try_spawn_user,
-    uid_members, unlock_all, unmap_user, unshare_cgroup, unshare_files, unshare_fs,
-    unshare_ipc_reserved, unshare_mnt, unshare_pid, unshare_time, unshare_user, unshare_uts,
-    user_frame_at, user_mapped, user_range_sealed, vfork, vma_copy, vma_count_reached, vma_gaps,
-    vma_kind_at, vma_prot_at, vma_range_free, wait_any_child_event, wait_child_event,
-    wait_for_interrupt, wake, wake_wall_sleepers, with_current_credentials, with_placement,
-    write_user, write_user_forced_of, write_user_of, yield_now,
+    madvise_dontneed, major_faults_both_of, major_faults_of, map_anon, map_anon_named, map_facts,
+    map_facts_meta, map_frames, mapped_pages, mapping_name_at, mapping_span_at, maxrss_of,
+    may_inspect, may_mint_pid_ns, may_signal, membarrier_registrations, minflt_of, mount_subject,
+    move_eager_ranges, move_user_page, munmap_user, name_user_range, named_process, named_thread,
+    nice_ceiling_of, nice_of, note_blk_counts, note_blk_mailbox, note_blk_wait,
+    note_claim_registration, note_claim_wake, note_claim_wake_result, note_ext4_scratch,
+    note_fill_begin, note_fill_end, note_fill_owner, note_run_begin, note_run_end, note_run_owner,
+    note_syscall, ns_of, oom_score_adj_of, out_of_memory, own_pid_number, page_present,
+    page_present_in, parent_group_of, parent_of, park_site, parks_of, pause, pending_record_of,
+    personality_of, pgid_of, pid_chain_of, pid_number_of, pid_numbers_of, pidfd_fd_table,
+    pidfd_generation, pidfd_group_alive, pidfd_identity, pidfd_live_member, pidfd_still_names,
+    pidfd_task_alive, poll_any_child_event, poll_child_event, populate_forced_page_at,
+    populate_user_page_at, preempt, preempt_at, prefault_clear_tid, prev_syscall, process_members,
+    protect_user, protect_user_range, raise_sigpipe, range_is_mapped, read_user,
+    read_user_forced_of, read_user_of, record_eager_range, register_membarrier,
+    release_controlling_tty, release_user_frames, reserve_description, reserve_split,
+    reset_disposition, resident_pages, resolve_anon_fault, resolve_cow_fault, resolve_pid,
+    resolve_script, resolve_stack_growth, restore_temporary_blocked, resume_traced,
+    resume_traced_with, retime_wall_timers, retired_slot_for_number, retired_status, rlimits_of,
+    robust_head, robust_head_of, root_ns, run_owner, run_seccomp_filters, runnable_count,
+    running_fd, saved_auxv_of, seal_user_range, send_signal, send_signal_every_process,
+    send_signal_group, send_signal_group_checked, send_signal_group_info, send_signal_info,
+    send_signal_process, send_signal_process_info, send_signal_tkill, session_of, session_of_tty,
+    set_brk_base, set_child_subreaper, set_clear_tid, set_current_blocked, set_current_comm,
+    set_current_identity, set_current_rlimit, set_current_tls, set_current_umask, set_cwd,
+    set_cwd_path, set_ioprio, set_ipc_ns, set_lock_future, set_locked, set_mnt_table, set_net_ns,
+    set_nice, set_no_new_privs, set_oom_score_adj, set_pdeathsig, set_pgid, set_robust_head,
+    set_root, set_seccomp_filter, set_seccomp_strict, set_signal_action, set_signal_alt_stack,
+    set_temporary_blocked, set_trace_options, set_tracer, setns_mnt, setns_pid, setns_time,
+    setns_user, setns_uts, shm_attachment_at, shm_attachment_count, signal_action,
+    signal_alt_stack, sleep_ns, sleep_ticks, sleep_until_process_cpu, sleep_until_wall,
+    slot_tenant, snapshot, snapshots, space_root_of, spawn, spawn_permanent, spawn_user,
+    stack_trace_text, started, stop_of, strongest_ioprio, switches_of, syscall_frame_of,
+    take_child_event, take_continued_report, take_deliverable_siginfo, take_deliverable_signal,
+    take_exit_code, take_fatal_signal, take_mmap_range, take_pending_event, take_signal_in_set,
+    take_stop_report, take_vmas, task_alive, task_count, task_state, task_wait,
+    thread_group_has_siblings, thread_group_of, thread_snapshots, time_offsets, timer_alloc,
+    timer_arm, timer_lines, timer_overrun, timer_remove, timer_state, tls_of, trace_options,
+    trace_syscall, tracer_of, try_spawn_user, uid_members, unlock_all, unmap_user, unshare_cgroup,
+    unshare_files, unshare_fs, unshare_ipc_reserved, unshare_mnt, unshare_pid, unshare_time,
+    unshare_user, unshare_uts, user_frame_at, user_mapped, user_range_sealed, vfork, vma_copy,
+    vma_count_reached, vma_gaps, vma_kind_at, vma_prot_at, vma_range_free, wait_any_child_event,
+    wait_child_event, wait_for_interrupt, wake, wake_wall_sleepers, with_current_credentials,
+    with_placement, write_user, write_user_forced_of, write_user_of, yield_now,
 };
 
 /// The permissions the VMA covering a page grants - `UFFDIO_COPY` installs the
@@ -838,6 +838,18 @@ pub fn current_faults() -> (u64, u64, u64) {
 
 #[cfg(not(target_os = "none"))]
 pub fn minflt_of(_id: TaskId) -> Option<u64> {
+    None
+}
+
+/// The host build resolves no fault through `runtime`'s books either, so both
+/// major answers are `None` - the same honest absence as [`minflt_of`].
+#[cfg(not(target_os = "none"))]
+pub fn major_faults_of(_id: TaskId) -> Option<u64> {
+    None
+}
+
+#[cfg(not(target_os = "none"))]
+pub fn major_faults_both_of(_id: TaskId) -> Option<u64> {
     None
 }
 

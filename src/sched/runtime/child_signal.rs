@@ -1772,6 +1772,36 @@ pub fn current_faults() -> (u64, u64, u64) {
     )
 }
 
+/// This group's own **major** faults by id - `RUSAGE_SELF`'s `ru_majflt` and
+/// `/proc/<pid>/stat`'s field 12, the other half of the minor book
+/// [`current_faults`] reads.
+///
+/// Two books because the fact that separates them is only known where the page
+/// came from: `finish_adopt` charges from the [`crate::mm::vma::Fill`] the
+/// mapped object answered (`docs/BUGS.md` BUG-005).
+#[cfg(target_os = "none")]
+pub fn major_faults_of(id: TaskId) -> Option<u64> {
+    with_table(|t| {
+        t.tasks
+            .get(id.0)
+            .and_then(|slot| slot.as_ref())
+            .map(|task| task.mm.major_faults_own())
+    })
+}
+
+/// This group's own **plus its reaped children's** major faults by id -
+/// `cmajflt` is the difference, the same shape [`current_faults`] answers for
+/// the minor book.
+#[cfg(target_os = "none")]
+pub fn major_faults_both_of(id: TaskId) -> Option<u64> {
+    with_table(|t| {
+        t.tasks
+            .get(id.0)
+            .and_then(|slot| slot.as_ref())
+            .map(|task| task.mm.major_faults_both())
+    })
+}
+
 /// A live task's own-plus-children minor faults by id - the [`switches_of`]
 /// shape, for the two `wait` event classes reported while the child is still
 /// in the table (a stop and a resume). `None` when the slot is gone, which a

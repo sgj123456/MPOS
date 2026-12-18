@@ -74,7 +74,7 @@ impl Drop for FilePages {
 impl crate::mm::vma::MappedObject for FilePages {
     fn frame_at(&self, index: u64) -> Option<usize> {
         match self.page_at(index) {
-            crate::mm::vma::PageFetch::Frame(frame) => Some(frame),
+            crate::mm::vma::PageFetch::Frame { frame, .. } => Some(frame),
             // Three non-answers are an absence as far as this method is
             // concerned; `page_at` is where the difference between them is
             // kept, and the fault path asks that one.
@@ -104,6 +104,11 @@ impl crate::mm::vma::MappedObject for FilePages {
         if start as u64 >= len {
             return crate::mm::vma::PageFetch::BeyondEnd;
         }
+        // What this fill costs is the inode's answer, taken **before** the
+        // read consumes the cache hit it describes: after the read every block
+        // is resident by construction and the question would answer minor for
+        // every page (`docs/BUGS.md` BUG-005).
+        let fill = self.inode.fill_cost(start as u64);
         let Some(frame) = crate::mm::alloc_user_frame() else {
             return crate::mm::vma::PageFetch::Absent;
         };
@@ -143,7 +148,7 @@ impl crate::mm::vma::MappedObject for FilePages {
                 }
             }
         }
-        crate::mm::vma::PageFetch::Frame(frame)
+        crate::mm::vma::PageFetch::Frame { frame, fill }
     }
 
     /// The filesystem device and inode number, which is what `/proc/<pid>/maps`

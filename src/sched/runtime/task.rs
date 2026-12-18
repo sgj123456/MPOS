@@ -1551,6 +1551,13 @@ pub(crate) struct Task {
     /// own. A group's figure is `Mm::minflt`; this is the per-thread one, and
     /// the two differ the moment a process has two threads.
     pub(crate) minflt: core::sync::atomic::AtomicU64,
+    /// This thread's **major** faults - `task/<tid>/stat`'s field 12, the pair
+    /// of [`Self::minflt`] above.
+    ///
+    /// The group's is `Mm::majflt`; this is the per-thread one, and the two
+    /// are charged together by `child_mm::charge_fault` so a fault cannot land
+    /// in one book and miss the other (`docs/BUGS.md` BUG-005).
+    pub(crate) majflt: core::sync::atomic::AtomicU64,
     /// What this thread has asked the kernel to move, and how many times -
     /// `/proc/<pid>/io`'s first four lines, per thread.
     ///
@@ -2393,6 +2400,7 @@ impl Task {
             syscw: core::sync::atomic::AtomicU64::new(0),
             nvcsw: core::sync::atomic::AtomicU64::new(0),
             minflt: core::sync::atomic::AtomicU64::new(0),
+            majflt: core::sync::atomic::AtomicU64::new(0),
             nivcsw: core::sync::atomic::AtomicU64::new(0),
             start_nanos: crate::hal::since_boot_nanos(),
             sem_undo: None,
@@ -3950,6 +3958,7 @@ impl Table {
             syscw: core::sync::atomic::AtomicU64::new(0),
             nvcsw: core::sync::atomic::AtomicU64::new(0),
             minflt: core::sync::atomic::AtomicU64::new(0),
+            majflt: core::sync::atomic::AtomicU64::new(0),
             nivcsw: core::sync::atomic::AtomicU64::new(0),
             start_nanos: crate::hal::since_boot_nanos(),
             // A kernel task has no System V adjustments to record or apply.
@@ -4594,7 +4603,7 @@ impl Table {
             (u64, u64, u64, u64),
             (u64, u64, u64, u64),
             u64,
-            u64,
+            (u64, u64),
         )> = alloc::vec::Vec::new();
         let current = self.cur();
         // Which task each core is running *right now*. A task is not freeable
@@ -4678,7 +4687,7 @@ impl Table {
                     task.mm.cpu_all(),
                     task.mm.switches_all(),
                     task.mm.maxrss_both(),
-                    task.mm.minor_faults_both(),
+                    task.mm.faults_both(),
                 ));
             }
 
@@ -4732,7 +4741,8 @@ impl Table {
                 parent_task.mm.absorb_child(child);
                 parent_task.mm.absorb_child_switches(switches);
                 parent_task.mm.absorb_child_maxrss(maxrss);
-                parent_task.mm.absorb_child_faults(faults);
+                parent_task.mm.absorb_child_faults(faults.0);
+                parent_task.mm.absorb_child_major_faults(faults.1);
             }
         }
     }

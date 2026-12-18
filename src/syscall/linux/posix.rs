@@ -1348,6 +1348,18 @@ pub fn handle_msync(args: [usize; ARG_COUNT]) -> isize {
 /// questions the caller is really asking are whether the range is mapped at
 /// all (an unmapped page is `ENOMEM`, the man page's own answer) and whether
 /// the vec is large enough.
+///
+/// A **file** mapping diverges here, and the reason is named rather than
+/// hidden: Linux answers page-cache residency, which is why a fresh mapping of
+/// a cached file reads resident and the same mapping after
+/// `POSIX_FADV_DONTNEED` reads not - measured on 7.3.6
+/// (`docs/notes/probes/probe-mincore.c`). This kernel keeps no page cache (the
+/// block cache is the filesystem's, not an evictable mapping store), so the
+/// only residency it can observe is the mapping's own PTE and a page it has
+/// not faulted yet is "not resident" whatever the file's blocks say. Same
+/// missing object as `docs/BUGS.md` BUG-006 and BUG-111; what a caller loses is
+/// the ability to *prove* a page is cold, which is a fixture's loss, not a
+/// program's.
 pub fn handle_mincore(args: [usize; ARG_COUNT], from_user: bool) -> isize {
     let (addr, len, vec) = (args[0], args[1], args[2]);
     if addr % PAGE_SIZE != 0 {

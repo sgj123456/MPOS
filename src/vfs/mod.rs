@@ -852,6 +852,33 @@ pub trait Inode: Send + Sync + core::any::Any {
         Err(VfsError::Unsupported)
     }
 
+    /// What a read of this node costs the machine: memory, or a device.
+    ///
+    /// The fact `/proc/<pid>/stat`'s `majflt` is built from. Linux counts a
+    /// page the kernel had to fetch from storage as a **major** fault and one
+    /// it found already in memory as a **minor** one - measured on 7.3.6, one
+    /// page of one mapping moves `majflt` on its first read after an eviction
+    /// and `minflt` on the re-touch that follows
+    /// (`docs/notes/probes/probe-page-books.c`). This kernel's block cache is
+    /// the same book at 4 KiB granularity: a block it already holds is a hit,
+    /// one it has to load is a device call.
+    ///
+    /// So the *node* answers, because the node is what knows: a `memfd`, a
+    /// DMA buffer, a System V segment and a pipe hold bytes in memory and are
+    /// [`Fill::Minor`]; a filesystem inode reads blocks from its device and
+    /// answers [`Fill::Major`] when the block was not resident. The default is
+    /// `Minor` for the reason [`MappedObject::page_at`]'s is - a node that
+    /// does not override keeps today's answer rather than inventing one.
+    ///
+    /// # This may read a cache
+    ///
+    /// A node that answers `Major` only when its cache missed has to ask the
+    /// cache, which is a lock - never take it from interrupt context, and
+    /// never inside the task table's borrow.
+    fn fill_cost(&self, _offset: u64) -> crate::mm::vma::Fill {
+        crate::mm::vma::Fill::Minor
+    }
+
     /// Write at an absolute offset, extending as needed. Returns bytes stored.
     fn write_at(&self, offset: u64, buf: &[u8]) -> VfsResult<usize> {
         let _ = (offset, buf);
@@ -1219,7 +1246,12 @@ pub trait Inode: Send + Sync + core::any::Any {
     /// kinds.
     fn mmap_page_at(&self, index: u64) -> crate::mm::vma::PageFetch {
         match self.mmap_frame(index) {
-            Some(frame) => crate::mm::vma::PageFetch::Frame(frame),
+            // A node that owns frames holds them in memory: no device read, so
+            // a fault of one is minor (`docs/BUGS.md` BUG-005).
+            Some(frame) => crate::mm::vma::PageFetch::Frame {
+                frame,
+                fill: crate::mm::vma::Fill::Minor,
+            },
             None => crate::mm::vma::PageFetch::Absent,
         }
     }
