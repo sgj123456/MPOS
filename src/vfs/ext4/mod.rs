@@ -5374,6 +5374,83 @@ impl Inode for Ext4Ino {
     /// between the copy and the unlink left two bodies where Linux leaves one
     /// name moved.
     ///
+    /// Move `a` to `b` and leave a **whiteout** where `a` was.
+    ///
+    /// Two steps in the order `RamDir` uses and for the same reason: the
+    /// **rename first**, so the node is never held by a whiteout that claims to
+    /// have replaced it, then the character device with number `0` in the name
+    /// that is now free.
+    ///
+    /// This answered `Unsupported` while `Inode::create` refused a device node
+    /// here, and that stopped being true when `i_rdev` began to be stored (item
+    /// 372: the old eight-plus-eight pair in `i_block[0]`, the full
+    /// `new_encode_dev` word in `i_block[1]`). So the only thing missing was
+    /// this: `make_child(CharDev, Some((0, 0)))` is the same create a `mknod`
+    /// reaches, and the mode is `0000` - what `wout2.c` measured Linux's
+    /// overlayfs whiteout reads back as.
+    ///
+    /// The two edits are two batches rather than one transaction, and that is
+    /// the same trade `whiteout_rename`'s ramfs twin makes: the rename is
+    /// already one transaction of its own, and a crash between them leaves the
+    /// node at the new name with the old one empty - a rename without its
+    /// whiteout, reported by the `Err` this returns, rather than a lost node.
+    fn whiteout_rename(&self, a: &str, b: &str) -> VfsResult<()> {
+        self.fs.writable()?;
+        self.require_dir()?;
+        // The inode is allocated **inside** the operation: `begin_operation`
+        // flushes whatever is dirty before it opens, so an allocation made
+        // before it would be a transaction of its own (`flush_all` there is
+        // §3.129's rule, not a bug to work around here).
+        // Both names are in this directory (the caller refuses a cross-directory
+        // whiteout with `EXDEV`), so the edits below are one directory's own
+        // record: the entry moves from `a` to `b`, then the whiteout takes the
+        // vacated name. One transaction - which is what `rename_child` cannot
+        // give this method, because it takes the destination as an
+        // `Arc<dyn Inode>` and `&self` is not one.
+        self.fs.begin_operation();
+        let edited = (|| -> VfsResult<()> {
+            let white = self
+                .fs
+                .new_inode(NodeKind::CharDev, self.ino, Some((0, 0)), Some(0))?;
+            let mut dir = self.data()?;
+            let child = self
+                .fs
+                .dir_lookup(self.ino, &dir, a)?
+                .ok_or(VfsError::NoEntry)?;
+            let child_data = self.fs.read_inode(child);
+            // A directory may be whited out and its tree travels: the dirent
+            // moves and the `..` is rewritten with it.
+            let kind = vfs_kind(&child_data);
+            let ftype = match kind {
+                NodeKind::Dir => FT_DIR,
+                NodeKind::Symlink => FT_SYMLINK,
+                _ => FT_REG,
+            };
+            // A plain rename replaces a taken target; the caller has already
+            // removed whatever held `b` (measured: `WHITEOUT a -> b` where `b`
+            // exists leaves `b` holding `a`'s node).
+            if self.fs.dir_lookup(self.ino, &dir, b)?.is_some() {
+                self.fs.dir_remove(&mut dir, self.ino, b)?;
+            }
+            self.fs.dir_remove(&mut dir, self.ino, a)?;
+            self.fs.dir_add(&mut dir, self.ino, b, child, ftype)?;
+            if kind == NodeKind::Dir {
+                self.fs.set_dir_parent(child, self.ino)?;
+            }
+            // The whiteout in the freed name, at `mknod`'s measured whiteout
+            // mode (`0o000`, `wout2.c`).
+            self.fs.dir_add(&mut dir, self.ino, a, white, FT_CHRDEV)?;
+            if kind == NodeKind::Dir {
+                // The name `a` held a directory and the whiteout is not one.
+                dir.links -= 1;
+            }
+            self.fs.write_inode(self.ino, &dir);
+            Ok(())
+        })();
+        self.fs.end_operation();
+        edited
+    }
+
     /// The old and new names may be in one directory or two; only the dirent
     /// moves either way, so there is no `..` to follow and no link count to
     /// change. The replace target (already kind-checked by the caller) is
@@ -6812,6 +6889,14 @@ mod tests {
     /// both reads below planned a sixteen-block run apiece.
     #[test]
     fn a_resident_block_is_copied_not_planned() {
+        // `RUN_PLANS` is process-global and this claim is a *difference* of
+        // it, so any test that plans a run in parallel makes the difference
+        // read as a plan. The tree's answer to a claim about a global is
+        // `sched::test_lock` (its other users: `smp`, `aio`, `timerfd`);
+        // measured 2026-12-18, without it this reddened once in three whole
+        // runs when the inline-csum test built and mounted its own image
+        // beside it.
+        let _only = crate::sched::test_lock::take();
         let fs = Arc::new(mounted(Arc::new(format())));
         let root = fs.root();
         let file = root.create("paged", NodeKind::File, None).expect("create");
@@ -9536,6 +9621,64 @@ mod tests {
     /// §3.82: a rename is one journal transaction, so a crash between its two
     /// directory-block edits leaves the old name or the new one - the two torn
     /// states §3.80 measured by hand.
+    /// `RENAME_WHITEOUT` on ext4: the name moves and a `rdev 0` character node
+    /// takes its place, both in one transaction.
+    ///
+    /// The measurement it follows is `wout2.c`'s (Linux 7.3.4): the node left
+    /// behind reads `mode 0000`, `S_ISCHR`, `rdev 0`, and a taken target is
+    /// replaced. This filesystem answered `Unsupported` while a device node had
+    /// nowhere to live in its records; item 372 gave it `i_rdev`, so the only
+    /// missing piece was the method (`docs/BUGS.md` BUG-008).
+    #[test]
+    fn a_whiteout_moves_the_name_and_leaves_a_device_node() {
+        // The roomy log, for the reason the create test uses it: a whiteout is
+        // a name moved plus an inode made, and the eight-block fixture log
+        // cannot hold either edit as one transaction (it chunks, and a chunked
+        // batch is what "the log cannot hold it" means - not a second
+        // operation).
+        let dev = roomy_journaled_volume();
+        let fs = mounted(dev.clone());
+        let root = fs.root();
+        let before = journal_super(&dev);
+        root.create("a", NodeKind::File, None).expect("create a");
+        root.whiteout_rename("a", "b").expect("whiteout a -> b");
+        fs.core.checkpoint_pending();
+        let after = journal_super(&dev);
+        assert_eq!(after.1, 0, "the log checkpoints before the call returns");
+        assert_eq!(
+            after.0,
+            before.0 + 2,
+            "one transaction for the create and one for the whiteout \
+             (before {before:?}, after {after:?})"
+        );
+        // The moved node is at `b`, and `a` names a character device numbered 0.
+        let moved = root.lookup("b").expect("b names the moved node");
+        assert_eq!(moved.metadata().kind, NodeKind::File, "b holds what a held");
+        let white = root.lookup("a").expect("a names the whiteout");
+        assert_eq!(
+            white.metadata().kind,
+            NodeKind::CharDev,
+            "a whiteouts with S_IFCHR"
+        );
+        // The number and the mode are the inode's, which `Metadata` does not
+        // carry: asked of the node itself, as `mknod`'s own tests do.
+        assert_eq!(white.rdev(), Some((0, 0)), "and its number is zero");
+        assert_eq!(white.mode() & 0o7777, 0, "at mknod's whiteout mode 0000");
+        fs.flush_all();
+        drop(fs);
+        // A remount reads the same tree: the two records are on the medium.
+        let fs = mounted(dev as Arc<dyn BlockDev>);
+        let root = fs.root();
+        assert_eq!(
+            root.lookup("b").expect("b after remount").metadata().kind,
+            NodeKind::File
+        );
+        assert_eq!(
+            root.lookup("a").expect("a after remount").metadata().kind,
+            NodeKind::CharDev
+        );
+    }
+
     #[test]
     fn a_rename_is_one_journal_transaction() {
         let dev = journaled_volume();
@@ -15703,13 +15846,67 @@ mod tests {
     /// Item 442's remaining named gap: the inline tail writer on a
     /// `metadata_csum` volume. `edit_inode_xattrs` restamps the inode checksum
     /// over the whole record, so a 100-byte body that stays inline must still
-    /// leave a checksummed image `e2fsck -fn` calls clean. The probe's section E
-    /// builds the writable image and prints `MPOS_EXT4_INLINE_CSUM_IMG`.
+    /// leave a checksummed image `e2fsck -fn` calls clean.
+    ///
+    /// It **builds its own image** rather than reading a probe's env var, and
+    /// that is what closes this as a `BUG-023` row: an environment-gated test
+    /// returns early, so the default gate built no image and this writer had
+    /// never been exercised on a checksummed volume - the row's own words. The
+    /// host tools are the ones the tree already requires (`mke2fs`, `debugfs`,
+    /// `e2fsck`), and a test that cannot make its own fixture is one whose
+    /// missing fixture looks like a pass.
+    ///
+    /// Three claims, and the third is the referee: the inode's own checksum
+    /// still verifies on a fresh mount (a one-bit wrong restamp reddens it -
+    /// measured, `Unclean` at the lookup), and `e2fsck -fn` accepts the image
+    /// the write left. The last one is the *reference* checker rather than this
+    /// tree's own reader, which is why it is here: the first two could agree
+    /// with each other while both disagreeing with e2fsprogs, and only the
+    /// third can tell.
     #[test]
     fn an_inline_body_stays_inline_on_a_checksummed_volume() {
-        let Ok(path) = std::env::var("MPOS_EXT4_INLINE_CSUM_IMG") else {
-            return;
+        // The fixture, made the way the probe's section E makes it: a
+        // `metadata_csum` + `inline_data` volume holding a 30-byte inline file.
+        let dir =
+            std::env::temp_dir().join(std::format!("mpos-inline-csum-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("the fixture directory");
+        let path = dir.join("rwc.img");
+        let img = path.to_str().expect("utf-8 path").to_string();
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new(args[0])
+                .args(&args[1..])
+                .output()
+                .unwrap_or_else(|e| panic!("{args:?} runs: {e}"));
+            assert!(out.status.success(), "{args:?} failed: {out:?}");
         };
+        assert!(
+            std::process::Command::new("truncate")
+                .args(["-s", "16M"])
+                .arg(&path)
+                .status()
+                .expect("truncate runs")
+                .success()
+        );
+        run(&[
+            "mke2fs",
+            "-q",
+            "-F",
+            "-t",
+            "ext4",
+            "-b",
+            "1024",
+            "-I",
+            "256",
+            "-O",
+            "inline_data,metadata_csum,^has_journal",
+            &img,
+        ]);
+        let body_file = dir.join("v30.bin");
+        std::fs::write(&body_file, vec![b'B'; 30]).expect("the body file");
+        // `format!` is not in this module's `no_std` prelude; this is a `std`
+        // test build, so the command string comes from `std::format`.
+        let write_cmd = std::format!("write {} v30", body_file.display());
+        run(&["debugfs", "-w", "-R", &write_cmd, &img]);
         let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -15754,6 +15951,18 @@ mod tests {
             read_all(&*fs2.root().lookup("v30").expect("v30"), 100),
             body,
             "the checksummed inline body reads back after a remount"
+        );
+        // The reference checker, on the image this write left. `e2fsck -fn`
+        // exits 0 on a clean volume and 4 on errors it found; the status is
+        // what `-fn` prints (`e2fsck` 1.47.1's own exit code table).
+        let out = std::process::Command::new("e2fsck")
+            .args(["-fn", &img])
+            .output()
+            .expect("e2fsck runs");
+        assert!(
+            out.status.code().is_some_and(|c| c <= 3),
+            "e2fsck -fn accepts the image the inline write left: {:?}",
+            out.status
         );
     }
 

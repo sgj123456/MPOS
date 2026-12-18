@@ -274,11 +274,13 @@ fn main() {
     //
     // `RENAME_WHITEOUT` is the one flag whose answer depends on the
     // *filesystem*: the man page says it "requires support from the underlying
-    // filesystem", and here ramfs keeps `i_rdev` and can make the node while
-    // ext4 has nowhere to put one. The sweep machine's root is ramfs and the
-    // aarch64 root is ext4, so this program's claims are made where the answer
-    // is the served one - a filesystem without support answers `EOPNOTSUPP`,
-    // which is a truth about that medium rather than a divergence.
+    // filesystem". **Both filesystems here serve it now** - ramfs always could
+    // (it keeps `i_rdev`), and ext4 joined when its records began to store the
+    // number (item 372); its `whiteout_rename` used to answer `Unsupported` on
+    // the stale claim that it had nowhere to put one (`docs/BUGS.md` BUG-008).
+    // The claim below is the one that would have caught that: on a root whose
+    // filesystem is one this kernel writes, the call is **served**, not merely
+    // "served or refused".
     const WHITEOUT: u64 = 0x4;
     let wo = "/tmp/t-renameat2_wo";
     let wo2 = "/tmp/t-renameat2_wo2";
@@ -296,14 +298,15 @@ fn main() {
     let _ = std::fs::write(wo, b"PAYLOAD");
     if std::fs::read(wo).is_ok() {
         let answered = renameat2(wo, wo2, WHITEOUT);
-        // Either the filesystem can make the node or it says so; both are
-        // honest, and which one this machine gives is a property of its root.
+        // `/tmp` is the root's own filesystem on both machines, and both serve
+        // the flag - so `EOPNOTSUPP` here is now a defect, not a property of
+        // the medium. `EINVAL` was never either.
         let supported = answered == 0;
         r.check(
             &format!(
-                "RENAME_WHITEOUT is served or answers EOPNOTSUPP, never EINVAL (got {answered})"
+                "RENAME_WHITEOUT is served on this root, never EINVAL or EOPNOTSUPP (got {answered})"
             ),
-            supported || refused(answered, libc::EOPNOTSUPP),
+            supported,
         );
         if supported {
             r.check(

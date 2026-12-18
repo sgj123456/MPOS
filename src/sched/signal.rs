@@ -508,7 +508,7 @@ pub fn signal_for_kind(kind: FaultKind) -> u8 {
         // (the scope.c probe). `BUS_ADRERR` rather than a `SEGV_*`
         // code, because the mapping covered the address and the access was
         // legal - the *object* has no such page.
-        FaultKind::ObjectEnd => SIGBUS,
+        FaultKind::ObjectEnd | FaultKind::ReadFailed => SIGBUS,
         FaultKind::Page | FaultKind::Other => SIGSEGV,
     }
 }
@@ -1058,7 +1058,15 @@ pub fn fault_record(kind: FaultKind, addr: usize, rip: usize, mapped: bool) -> (
         FaultKind::Alignment => (BUS_ADRALN, 0),
         // A page wholly past the object's end: `si_addr` is the faulting
         // address, as Linux's `do_sigbus` fills it in for the same case.
-        FaultKind::ObjectEnd => (BUS_ADRERR, addr),
+        // A page past the object's end and a failed read of a page inside it
+        // measured the same signal **and** the same code, so they share this
+        // row: `si_code` 2 at the page's address (`docs/BUGS.md` BUG-001,
+        // `docs/notes/probes/probe-sigbus-eio.c`).
+        // A page past the object's end and a failed read of a page inside it
+        // measured the same signal **and** the same code, so they share this
+        // row: `si_code` 2 at the page's address (`docs/BUGS.md` BUG-001,
+        // `docs/notes/probes/probe-sigbus-eio.c`).
+        FaultKind::ObjectEnd | FaultKind::ReadFailed => (BUS_ADRERR, addr),
         FaultKind::Other => (SI_KERNEL, 0),
     };
     let sig = signal_for_kind(kind);
@@ -1604,6 +1612,49 @@ mod tests {
         assert_eq!(accerr.code, SEGV_ACCERR);
         assert_eq!(accerr.addr, 0x7fff_0000);
         assert_ne!(accerr.code, SEGV_MAPERR);
+    }
+
+    /// A page past the object's end and a **failed read of a page inside it**
+    /// are the same verdict, and that is measured rather than assumed.
+    ///
+    /// Linux 7.3.6, a FUSE volume whose second page answers `EIO`: a private
+    /// read, a private write and a shared read all raised `SIGBUS`,
+    /// `si_code` `2` (`BUS_ADRERR`), `si_addr` the page's address
+    /// (`docs/notes/probes/probe-sigbus-eio.c`). `BUS_OBJERR` (3) - the code
+    /// this tree's comments used to name for the I/O case, and the reason the
+    /// failed read was answered `SIGSEGV` - is not what Linux produced. So the
+    /// counterfactual for BUG-001 is this row: route `ReadFailed` back to
+    /// `Page` and the two verdicts disagree with the measurement.
+    #[test]
+    fn a_failed_page_read_is_the_same_bus_error_as_a_page_past_the_end() {
+        for (name, kind) in [
+            ("a page past the object's end", FaultKind::ObjectEnd),
+            (
+                "a failed read of a page inside the object",
+                FaultKind::ReadFailed,
+            ),
+        ] {
+            assert_eq!(
+                signal_for_kind(kind),
+                SIGBUS,
+                "{name}: the signal Linux measured was SIGBUS"
+            );
+            let (sig, info) = fault_record(kind, 0x7f00_2000, 0x401000, true);
+            assert_eq!(sig, SIGBUS, "{name}: the queued signal");
+            assert_eq!(
+                info.code, BUS_ADRERR,
+                "{name}: si_code {} where Linux measured BUS_ADRERR (2)",
+                info.code
+            );
+            assert_eq!(
+                info.addr, 0x7f00_2000,
+                "{name}: si_addr is the faulting address"
+            );
+        }
+        // The kinds stay distinct even though the record is the same: a fault
+        // path that knows *which* fact it got is worth more than one that only
+        // knows "a bus error".
+        assert_ne!(FaultKind::ObjectEnd, FaultKind::ReadFailed);
     }
 
     /// The four fault classes Linux measured `SEGV_ACCERR` for, and the two it

@@ -50,6 +50,15 @@
 /// with `SIGSEGV`. Only the object knows which it is, so only the object can
 /// ask for this answer - which is why the row exists rather than the fault path
 /// guessing from the address.
+///
+/// The fifth is [`FaultAnswer::ReadFailed`], the same kind of fact from the
+/// other direction: the object *has* the page and the read that would fill it
+/// failed (`EIO`). Measured on Linux 7.3.6 through a FUSE volume whose page
+/// answers `EIO` (`docs/notes/probes/probe-sigbus-eio.c`), the signal is
+/// `SIGBUS` `BUS_ADRERR` - the same record `ObjectEnd` gets. It is its own
+/// answer rather than folded into `ObjectEnd` because a fault path that knew
+/// which happened is worth more than one that only knew "a bus error": the
+/// first is a damaged filesystem, the second is a mapping longer than its file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FaultAnswer {
     /// The page is there now; the faulting instruction can be re-executed.
@@ -62,6 +71,11 @@ pub enum FaultAnswer {
     /// The address is inside a mapping, the access was permitted, and the
     /// object mapped there has no page at this index: `SIGBUS`/`BUS_ADRERR`.
     ObjectEnd,
+    /// The same position as [`FaultAnswer::ObjectEnd`] and the same signal,
+    /// but the page *is* in the object and its read failed (`EIO`): a damaged
+    /// filesystem rather than a mapping longer than its file. Measured
+    /// `SIGBUS`/`BUS_ADRERR` (`docs/notes/probes/probe-sigbus-eio.c`).
+    ReadFailed,
 }
 
 pub use mpos_vm::FaultKind;

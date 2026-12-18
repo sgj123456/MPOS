@@ -86,7 +86,8 @@ unsafe impl Sync for SharedBlock {}
 
 /// One block per case, because each case needs a list of its own and the
 /// kernel walks each dying thread's registered head.
-static BLOCKS: [SharedBlock; 6] = [
+static BLOCKS: [SharedBlock; 7] = [
+    SharedBlock(core::cell::UnsafeCell::new(Shared::new())),
     SharedBlock(core::cell::UnsafeCell::new(Shared::new())),
     SharedBlock(core::cell::UnsafeCell::new(Shared::new())),
     SharedBlock(core::cell::UnsafeCell::new(Shared::new())),
@@ -104,7 +105,8 @@ const FUTEX_TID_MASK: u32 = 0x3fff_ffff;
 const FUTEX_WAIT: i32 = 0;
 
 /// `1` once the holder has armed the word, `2` if its registration failed.
-static ARMED: [AtomicUsize; 6] = [
+static ARMED: [AtomicUsize; 7] = [
+    AtomicUsize::new(0),
     AtomicUsize::new(0),
     AtomicUsize::new(0),
     AtomicUsize::new(0),
@@ -113,7 +115,8 @@ static ARMED: [AtomicUsize; 6] = [
     AtomicUsize::new(0),
 ];
 /// Set by the parent to let the holder exit.
-static DIE: [AtomicUsize; 6] = [
+static DIE: [AtomicUsize; 7] = [
+    AtomicUsize::new(0),
     AtomicUsize::new(0),
     AtomicUsize::new(0),
     AtomicUsize::new(0),
@@ -123,7 +126,8 @@ static DIE: [AtomicUsize; 6] = [
 ];
 /// `1` once a case's raw waiter is parked (it set `WAITERS` itself, as a
 /// libc's `__lll_lock_wait` does before its `FUTEX_WAIT`).
-static PARKED: [AtomicUsize; 6] = [
+static PARKED: [AtomicUsize; 7] = [
+    AtomicUsize::new(0),
     AtomicUsize::new(0),
     AtomicUsize::new(0),
     AtomicUsize::new(0),
@@ -132,7 +136,8 @@ static PARKED: [AtomicUsize; 6] = [
     AtomicUsize::new(0),
 ];
 /// The waiter's `FUTEX_WAIT` answer: `-1` while it has not returned.
-static WAITER_RC: [AtomicI32; 6] = [
+static WAITER_RC: [AtomicI32; 7] = [
+    AtomicI32::new(-1),
     AtomicI32::new(-1),
     AtomicI32::new(-1),
     AtomicI32::new(-1),
@@ -168,7 +173,7 @@ fn raw_futex(word: usize, op: i32, expected: u32) -> i32 {
 
 /// Spin until `flag[i]` is non-zero, bounded so a broken kernel reddens the
 /// claim instead of hanging the lane.
-fn wait_for(flag: &[AtomicUsize; 6], i: usize) -> bool {
+fn wait_for(flag: &[AtomicUsize; 7], i: usize) -> bool {
     let mut spins = 0usize;
     while flag[i].load(Ordering::Acquire) == 0 && spins < 200_000_000 {
         spins += 1;
@@ -422,6 +427,60 @@ fn main() {
     );
     DIE[5].store(1, Ordering::Release);
     let _ = e2.join();
+
+    // === F. `get_robust_list` names the *sibling*, not the caller =========
+    //
+    // The head is per thread, so the call that reads another thread's head is
+    // the one a libc uses (`get_robust_list(thread_tid, ..)`). It used to
+    // resolve only "myself": a sibling's tid was `ESRCH`, and a worker naming
+    // its leader was handed the caller's own head. Measured on Linux
+    // 7.3.6: the call answers `0`, `len` 24, and the head that thread
+    // registered.
+    static SIBLING_TID: AtomicUsize = AtomicUsize::new(0);
+    let f = std::thread::Builder::new()
+        .spawn(move || {
+            let tid = unsafe { libc::syscall(libc::SYS_gettid) as usize };
+            SIBLING_TID.store(tid, Ordering::Release);
+            holder(6, 0, false, true);
+        })
+        .expect("spawn case F");
+    if !wait_for(&ARMED, 6) {
+        r.check("case F armed", false);
+    }
+    let tid = SIBLING_TID.load(Ordering::Acquire);
+    let mut head: usize = 0;
+    let mut len: usize = 0;
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_get_robust_list,
+            tid as i32,
+            &mut head as *mut usize,
+            &mut len as *mut usize,
+        ) as i32
+    };
+    r.check(&format!("F: a sibling's head is served (rc {rc})"), rc == 0);
+    r.check(
+        &format!("F: and it is the head that sibling registered ({head:#x})"),
+        rc == 0 && head == head_address(6),
+    );
+    r.check("F: and the length is 24", rc == 0 && len == 24);
+    // A number that names no task is `ESRCH`, not a head.
+    let mut bad: usize = 0;
+    let mut bad_len: usize = 0;
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_get_robust_list,
+            i32::MAX,
+            &mut bad as *mut usize,
+            &mut bad_len as *mut usize,
+        ) as i32
+    };
+    r.check(
+        &format!("F: a number that names nothing is ESRCH (rc {rc})"),
+        rc == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH),
+    );
+    DIE[6].store(1, Ordering::Release);
+    let _ = f.join();
 
     r.finish()
 }

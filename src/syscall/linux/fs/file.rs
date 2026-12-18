@@ -2076,9 +2076,12 @@ pub fn mkdirat(args: [usize; ARG_COUNT], cwd: &Arc<dyn Inode>) -> isize {
 
 /// `renameat2(olddirfd, oldpath, newdirfd, newpath, flags)`.
 ///
-/// `RENAME_NOREPLACE` refuses to take a name that is already taken; the
-/// exchange and whiteout forms have no implementation underneath and answer
-/// `EINVAL`, as Linux does for a flag combination it cannot serve.
+/// `RENAME_NOREPLACE` refuses a name that is already taken; `RENAME_EXCHANGE`
+/// swaps the two names in place, and `RENAME_WHITEOUT` moves one and leaves the
+/// overlayfs node behind it. Both filesystems here serve the whiteout where
+/// they can store the node's number, and a type that cannot answers
+/// `EOPNOTSUPP` - what "requires support from the underlying filesystem"
+/// means.
 pub fn renameat2(args: [usize; ARG_COUNT], cwd: &Arc<dyn Inode>) -> isize {
     const RENAME_NOREPLACE: usize = 0x1;
     const RENAME_EXCHANGE: usize = 0x2;
@@ -3453,10 +3456,15 @@ fn known_filesystem(name: &str) -> bool {
 /// nothing parses. `source` is every type's (Linux accepts it for a
 /// pseudo-filesystem and ignores it, and so does `mount(2)` here), and devpts
 /// reads `mode`/`uid`/`gid` through `apply_mount_options` - the one filesystem
-/// in this kernel whose options are not decoration. A `tmpfs` `size=` is the
-/// named gap: Linux reads it, this kernel's tmpfs takes its budget from
-/// somewhere else, so the option is refused (`EINVAL`, Linux's answer for a
-/// key its own type does not know) instead of recorded and ignored.
+/// in this kernel whose options are not decoration.
+///
+/// **`tmpfs`'s two numbers are read.** `size=`/`nr_inodes=` go through
+/// `ramfs::usage_from_options`, so a mount whose string names its room keeps
+/// that room (`ENOSPC` at either, pinned by `t-tmpfs-limits` and
+/// `t-fsmount`); `mode=`/`uid=`/`gid=` are Linux's other tmpfs keys, accepted
+/// and not stored (`docs/notes/` §3.18 names that divergence). The doc here
+/// used to call `size=` a named gap while the code beside it accepted the key
+/// and `usage_from_options` parsed it - `docs/BUGS.md` BUG-024.
 fn option_key_accepted(fstype: &str, key: &str) -> bool {
     match fstype {
         // The keys each type's own mount path reads. `source` is every type's

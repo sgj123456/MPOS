@@ -1792,17 +1792,27 @@ fn sysctl_count(text: &str) -> VfsResult<usize> {
     Ok(count)
 }
 
-/// A sysctl knob whose value the kernel reports but does not enforce.
+/// A sysctl knob whose value the kernel **reports but does not act on**, and
+/// which therefore **refuses the write**.
 ///
-/// Each of these is a real Linux default, honestly labelled: the read answers
-/// what Linux would answer, and a write is accepted and ignored - the same
-/// deal `domainname` makes. This is not `sysctl -a` shrugging; a key that
-/// does not exist here is a key the kernel refuses (ENOENT on a plain open,
-/// EOPNOTSUPP when `sysctl -w` asks `open(O_CREAT)` to invent it), and a
-/// stub is a knob whose *policy* this kernel has no machinery to act on.
-/// Writing one changes what the next read says, not how the kernel behaves.
-fn stub(value: &'static str) -> Arc<dyn Inode> {
-    ctl(move || alloc::format!("{}\n", value), |_| Ok(()))
+/// It used to accept it: `|_| Ok(())` answered `0` and changed nothing, so a
+/// program that tuned `net.ipv4.tcp_syncookies` read its own value back only
+/// from its own memory while the kernel kept answering the old one - a write
+/// that reports success and has no effect is the shape `AGENTS.md` §4 refuses
+/// (an action this machine cannot perform is refused, not quietly reported
+/// done), and worse than a refusal, because a caller cannot branch on it.
+///
+/// `EOPNOTSUPP` is the answer, and it is what a knob with no machinery behind
+/// it owes: the read keeps Linux's shipped default (so a program that only
+/// reads is served), and `EINVAL`-with-`Ok` would be a claim this kernel does
+/// not keep. A knob the kernel *does* enforce gets its own `ctl` and its own
+/// store - `hostname`, `oom_score_adj`, `fs.mount-max`, the namespace
+/// ceilings - which is the difference between this helper and those.
+fn read_only_knob(value: &'static str) -> Arc<dyn Inode> {
+    ctl(
+        move || alloc::format!("{}\n", value),
+        |_| Err(VfsError::Unsupported),
+    )
 }
 
 /// A link to something that can go away.
@@ -7181,8 +7191,12 @@ impl ProcFs {
         // policy has machinery behind it here - no panic-timeout and no bpf
         // syscall at all - so each answers its Linux default and accepts the
         // write; see `stub`.
-        kernel.add("panic", NodeKind::File, stub("0"));
-        kernel.add("unprivileged_bpf_disabled", NodeKind::File, stub("2"));
+        kernel.add("panic", NodeKind::File, read_only_knob("0"));
+        kernel.add(
+            "unprivileged_bpf_disabled",
+            NodeKind::File,
+            read_only_knob("2"),
+        );
         kernel.add("random", NodeKind::Dir, random_dir());
         kernel.add("pty", NodeKind::Dir, pty_dir());
         sys.add("kernel", NodeKind::Dir, kernel);
@@ -7191,8 +7205,8 @@ impl ProcFs {
         // sense these knobs toggle, so the defaults are reported and writes
         // accepted, but nothing re-checks on the kernel's side.
         let fs_knobs = sys_dir();
-        fs_knobs.add("protected_hardlinks", NodeKind::File, stub("1"));
-        fs_knobs.add("protected_symlinks", NodeKind::File, stub("1"));
+        fs_knobs.add("protected_hardlinks", NodeKind::File, read_only_knob("1"));
+        fs_knobs.add("protected_symlinks", NodeKind::File, read_only_knob("1"));
         // `/proc/sys/fs/mount-max`: the per-namespace mount ceiling the table
         // enforces, Linux's own name and default (100 000). A write below what
         // is already mounted keeps those mounts and refuses the next with
@@ -7427,8 +7441,10 @@ impl ProcFs {
         sys.add("vm", NodeKind::Dir, vm);
         // `/proc/sys/net`: the per-protocol and per-interface knobs. The
         // network stack here is smoltcp with no sysctl surface, so every one
-        // of these is a `stub` - the Linux default as the answer, the write
-        // accepted, and no packet ever consults it.
+        // of these is a `read_only_knob` - the Linux default as the answer and
+        // the write **refused**, because smoltcp consults none of them and a
+        // write that answers `0` while changing nothing is the shape §4 refuses
+        // (`docs/BUGS.md` BUG-009).
         sys.add("net", NodeKind::Dir, sysnet_dir());
         self.root.add("sys", NodeKind::Dir, sys);
 
@@ -7589,7 +7605,7 @@ fn sysnet_dir() -> Arc<ProcDir> {
         for iface in ["all", "default"] {
             let entry = sys_dir();
             for (name, value) in keys {
-                entry.add(name, NodeKind::File, stub(value));
+                entry.add(name, NodeKind::File, read_only_knob(value));
             }
             conf.add(iface, NodeKind::Dir, entry);
         }
@@ -7598,10 +7614,10 @@ fn sysnet_dir() -> Arc<ProcDir> {
 
     let net = sys_dir();
     let ipv4 = sys_dir();
-    ipv4.add("tcp_syncookies", NodeKind::File, stub("1"));
-    ipv4.add("tcp_rfc1337", NodeKind::File, stub("0"));
+    ipv4.add("tcp_syncookies", NodeKind::File, read_only_knob("1"));
+    ipv4.add("tcp_rfc1337", NodeKind::File, read_only_knob("0"));
     // Linux's default is the empty range `1 0` - no group may ping.
-    ipv4.add("ping_group_range", NodeKind::File, stub("1 0"));
+    ipv4.add("ping_group_range", NodeKind::File, read_only_knob("1 0"));
     ipv4.add(
         "conf",
         NodeKind::Dir,

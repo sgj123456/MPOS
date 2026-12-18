@@ -1743,3 +1743,7 @@ path = "src/bin/fs/t-writev.rs"
 [[bin]]
 name = "t-xattr"
 path = "src/bin/fs/t-xattr.rs"
+
+[[bin]]
+name = "t-sysctl-net"
+path = "src/bin/fs/t-sysctl-net.rs"

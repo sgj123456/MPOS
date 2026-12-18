@@ -75,10 +75,12 @@ impl crate::mm::vma::MappedObject for FilePages {
     fn frame_at(&self, index: u64) -> Option<usize> {
         match self.page_at(index) {
             crate::mm::vma::PageFetch::Frame(frame) => Some(frame),
-            // Both non-answers are an absence as far as this method is
+            // Three non-answers are an absence as far as this method is
             // concerned; `page_at` is where the difference between them is
             // kept, and the fault path asks that one.
-            crate::mm::vma::PageFetch::Absent | crate::mm::vma::PageFetch::BeyondEnd => None,
+            crate::mm::vma::PageFetch::Absent
+            | crate::mm::vma::PageFetch::BeyondEnd
+            | crate::mm::vma::PageFetch::ReadFailed => None,
         }
     }
 
@@ -116,19 +118,28 @@ impl crate::mm::vma::MappedObject for FilePages {
         dest.fill(0);
         let mut done = 0;
         while done < dest.len() {
-            match self.inode.read_at((start + done) as u64, &mut dest[done..]) {
-                Ok(0) => break,
-                Ok(n) => done += n,
-                // A read that fails is an I/O error, and Linux's answer to one
-                // on a mapped page is indeed `SIGBUS` - but it is *not* this
-                // method's `BeyondEnd` row: that one says the object is
-                // shorter, and its `si_code` is `BUS_ADRERR` rather than the
-                // `BUS_OBJERR` an `EIO` carries. Until a kind exists for the
-                // I/O case it keeps the refusal, which ends as `SIGSEGV` - a
-                // named gap rather than a second, wrong signal.
-                Err(_) => {
+            // Which fact the read produced is `mm::vma::classify_read`'s, so
+            // the one place that decides what a `0` and an `Err` mean is
+            // host-compiled and has a test (`a_failed_read_is_the_bus_error_and
+            // _a_short_one_is_not`). The result is held rather than re-read:
+            // one read is one transfer.
+            let result = self.inode.read_at((start + done) as u64, &mut dest[done..]);
+            match crate::mm::vma::classify_read(result) {
+                crate::mm::vma::PageRead::Bytes(n) => done += n,
+                crate::mm::vma::PageRead::Short => break,
+                // A read that fails is the object's own fault report, not the
+                // process's: Linux raises `SIGBUS` for it, at the page's
+                // address, with `si_code` `BUS_ADRERR` (2) - measured on
+                // Linux 7.3.6 with a FUSE volume whose second page answers
+                // `EIO`, for a private read, a private write and a shared read
+                // alike (`docs/notes/probes/probe-sigbus-eio.c`). The
+                // `BUS_OBJERR` this comment used to argue for is not what that
+                // measurement shows, and the belief in it was why this case
+                // fell through to `SIGSEGV`; the frame goes back and the fault
+                // path is told which fact it got (`docs/BUGS.md` BUG-001).
+                crate::mm::vma::PageRead::Failed => {
                     crate::mm::free_frames(frame, 0);
-                    return crate::mm::vma::PageFetch::Absent;
+                    return crate::mm::vma::PageFetch::ReadFailed;
                 }
             }
         }

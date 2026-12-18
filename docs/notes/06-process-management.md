@@ -2944,3 +2944,99 @@ Gate: the x86_64 arm `PASS 391 programs, 6 lanes, kunit 528/0`, and the pin alon
 `PASS 1 programs, 1 lanes, kunit 88/0` there and `84/0` on aarch64; host
 `1806/0`; clippy within the ratchet; depgraph `8/8` pairs unmoved; both fmt
 workspaces clean.
+
+## §6.216 A failed page read is `SIGBUS`, and the `si_code` this tree had assumed was wrong (2026-12-18)
+
+BUG-001. `docs/BUGS.md` carried the row as "a mapped page whose `read_at` fails ends
+as `SIGSEGV`, where Linux sends `SIGBUS` with `BUS_OBJERR`", and the source comment
+explained why the fix was not made: `BeyondEnd`'s `si_code` is `BUS_ADRERR`, so
+folding the I/O case into it would be a second, wrong signal, and a third kind
+would have to be invented.
+
+**Both halves of that argument were wrong, and the measurement is what said so.**
+
+#### The instrument
+
+`docs/notes/probes/probe-sigbus-eio.c` - a FUSE filesystem, because FUSE is the one
+way an unprivileged process can make the read of a *mapped* page fail on demand. It
+serves a three-page file whose first two pages read and whose third answers `EIO`, so
+the fault happens on a page **inside** the object. That distinction cost two drafts:
+a short read at a page boundary reads as end-of-file, and the first and second drafts
+measured a `BUS_ADRERR` that was really a past-EOF fault (the fixture's size is
+`3 * PAGE` and the failing page starts at `2 * PAGE`; a mount that answered a straddling
+request short turned the third page's fault into "no such page").
+
+Two smaller traps, both worth writing down because both cost a cycle:
+
+* `fuse_main` was handed `argc = 6` for a five-entry `argv`, so it read past the array and
+  the daemon died with `Segmentation fault` before mounting. The probe now diagnoses
+  an early-exit child rather than waiting out its timeout in silence.
+* `mke2fs`'s `-O` list and a relative mountpoint: FUSE wants an absolute one, and the
+  probe converts rather than leaving `fusermount3` to refuse.
+
+Needs: `libfuse3`, a writable `/dev/fuse` (this host has it `crw-rw-rw-`), `fusermount3`
+setuid. No root.
+
+#### The measurement, Linux 7.3.6
+
+| subject | signal | `si_code` | `si_addr` |
+|---|---|---|---|
+| A. `MAP_PRIVATE`, read | `SIGBUS` (7) | **2** (`BUS_ADRERR`) | the faulting page |
+| B. `MAP_PRIVATE`, write | `SIGBUS` (7) | **2** (`BUS_ADRERR`) | the faulting page |
+| C. `MAP_SHARED`, read | `SIGBUS` (7) | **2** (`BUS_ADRERR`) | the faulting page |
+| D. a page that reads fine | no fault (value `0`) | - | - |
+
+So the failing read is `SIGBUS` **and** `BUS_ADRERR`: exactly the record a page past
+the object's end gets. `BUS_OBJERR` (3) is real in Linux's headers and is **not**
+what a failed page read produces. The subject D row is in the probe so a record
+from A-C cannot be read as "a fault that always happens".
+
+#### The code
+
+* `mm::vma::PageFetch::ReadFailed` - the fourth answer, and the one the old comment
+  argued against on a false premise.
+* `mm::vma::classify_read(Result<usize, E>) -> PageRead` - the *decision* of which fact
+  a read produced, lifted out of the frame-filling loop. The lift is the design fix:
+  `FilePages::page_at` spends `alloc_user_frame`, which is bare-metal only, so an
+  in-place decision had no host test - which is how the failed read stayed mis-answered.
+  `mm::vma` is host-compiled, so the one place that decides what a `0` and an `Err`
+  mean now has one.
+* `FaultKind::ReadFailed` in `crates/vm`, routed to `SIGBUS`/`BUS_ADRERR` beside
+  `ObjectEnd` in `sched::signal`. It stays a **distinct** kind even though the record
+  is the same: one fact is "the object is shorter than the page" and the other is
+  "the object is damaged", and if a future `si_code` separates them there is one place
+  to change.
+* `hal::kernel::FaultAnswer::ReadFailed`, carried through both ports' fault paths. At
+  EL1 on aarch64 there is no process to signal, so the new answer joins `ObjectEnd`
+  in the kernel-fault report.
+
+#### Pins
+
+* host, deterministic: `a_failed_read_is_the_bus_error_and_a_short_one_is_not`
+  (`mm::vma`) - `Ok(n)` is progress, `Ok(0)` is a legal short body (no fault), and
+  `Err` is `Failed`. Counterfactual (fold `Err` into `Short`): red, `left: Short`.
+* host, deterministic: `a_failed_page_read_is_the_same_bus_error_as_a_page_past_the_end`
+  (`sched::signal`) - both kinds answer `SIGBUS`/`BUS_ADRERR` at the faulting address, and
+  the kinds stay distinct. Counterfactual (route `ReadFailed` back to `Page`):
+  `left: 11` (`SIGSEGV`) against `right: 7` (`SIGBUS`).
+* guest reach: this kernel's only frame-backed mapping sources are `Memfd` (`BeyondEnd`,
+  BUG-103) and the file-backed `FilePages`; a guest cannot make an ext4 page read
+  fail without a damaged medium, which is why the measurement is a host FUSE probe
+  and the pins are the two decisions above. **Named residual**: no guest program
+  reconstructs "a page in the middle of a mapped file whose read answers EIO", so the
+  signal a *booted* machine delivers for `ReadFailed` is traced, not pinned by a
+  program.
+
+#### Also this round
+
+* `BUG-023` - the inline tail writer's test read its image from an env var, so the
+  default gate never built one. It now builds its own `mke2fs -O inline_data,metadata_csum`
+  image and adds `e2fsck -fn` as a third claim. Counterfactual (one bit flipped in the restamped
+  inode checksum): the remount refuses the record (`v30: Unclean`) and `e2fsck` reports
+  errors - both red.
+* `BUG-002` - `get_robust_list` resolved its pid through the scheduler and read the
+  per-task head (BUG-105's `Task.robust_head`); pin `t-robust-list` case F.
+* `a_resident_block_is_copied_not_planned` took `sched::test_lock`: its claim is a *difference*
+  of the process-global `RUN_PLANS` counter, and the new self-fixturing ext4 test
+  plans runs in parallel with it. Measured before the lock: red once in three whole host
+  runs; after it, three in three green.

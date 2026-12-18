@@ -80,6 +80,63 @@ pub enum PageFetch {
     Absent,
     /// The page lies wholly past the end of the object: `SIGBUS`, `BUS_ADRERR`.
     BeyondEnd,
+    /// The page is **inside** the object and the read that would fill it
+    /// failed - `EIO` from a device, a corrupt block, a refused sector.
+    ///
+    /// Linux's answer is measured rather than assumed: a FUSE volume whose
+    /// second page answers `EIO` raises `SIGBUS` with `si_code` `2`
+    /// (`BUS_ADRERR`) for a private *and* a shared mapping, read *and* write -
+    /// the same record a page past the end gets
+    /// (`docs/notes/probes/probe-sigbus-eio.c`). The `BUS_OBJERR` this tree's
+    /// comments used to name is **not** what Linux 7.3.6 produces for a failed
+    /// page read, and it was the reason a failed read was answered as
+    /// `SIGSEGV`; that reason is gone, so this variant exists and the answer
+    /// is `SIGBUS` (`docs/BUGS.md` BUG-001).
+    ReadFailed,
+}
+
+/// What one page-sized read of a mapped object answered.
+///
+/// The three cases are three **different** facts and the fault path answers
+/// each with a different signal, so they are named rather than collapsed into
+/// an `Option`: a read that returned bytes is progress, a read that returned
+/// zero is the object ending inside the page (the tail reads zeros, and Linux
+/// raises no signal for it), and a read that **failed** is a `SIGBUS`
+/// (`docs/BUGS.md` BUG-001).
+///
+/// It lives here rather than inline in the page source because the source
+/// spends frames and `alloc_user_frame` is bare-metal only, so the decision
+/// would otherwise have no host test at all - which is exactly how a failed
+/// read sat answered as `SIGSEGV` while a page past the end was answered
+/// correctly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageRead {
+    /// Some bytes arrived, and the count the read itself gave: a caller
+    /// advances by exactly this, so the classifier and its caller cannot
+    /// disagree about whether progress happened (a `Bytes(0)` is
+    /// unconstructible here, which is what keeps a fill loop from spinning).
+    Bytes(usize),
+    /// `Ok(0)`: the object ended inside this page - zeros, and no fault.
+    Short,
+    /// The read itself failed (`EIO`, a corrupt block, a refused sector).
+    Failed,
+}
+
+/// Which fact one page-sized read of a mapped object produced.
+///
+/// This is the whole of a page source's judgement about the read, taken out of
+/// the frame handling so a host test can drive it. The counterfactual for
+/// `docs/BUGS.md` BUG-001 is folding [`PageRead::Failed`] into
+/// [`PageRead::Short`]: a damaged page then reads as a zero tail instead of
+/// raising the `SIGBUS` Linux raises (measured on Linux 7.3.6 through a FUSE
+/// volume whose second page answers `EIO`,
+/// `docs/notes/probes/probe-sigbus-eio.c`).
+pub fn classify_read<E>(result: Result<usize, E>) -> PageRead {
+    match result {
+        Ok(0) => PageRead::Short,
+        Ok(n) => PageRead::Bytes(n),
+        Err(_) => PageRead::Failed,
+    }
 }
 
 pub trait MappedObject {
@@ -1981,5 +2038,35 @@ mod tests {
         assert_eq!(vm_book(rwx, false, Some("[stack]")), VmBook::Stack);
         // A name that is not the stack's decides nothing.
         assert_eq!(vm_book(rw, false, Some("/lib/libc.so")), VmBook::Data);
+    }
+
+    /// The three facts a page-sized read can produce, and that a `0` and an
+    /// `Err` are **not** the same one.
+    ///
+    /// The pin for `docs/BUGS.md` BUG-001 in the shape a host can test: the
+    /// arm that fills the page needs a bare-metal frame allocator, so the
+    /// decision was lifted into [`classify_read`], which is where the thing
+    /// that had it wrong is measurable. The counterfactual is the old code:
+    /// `Err(_)` folded into the absence the fault path answered `SIGSEGV` for
+    /// a page Linux raises `SIGBUS` on - measured on Linux 7.3.6 through a
+    /// FUSE volume whose second page answers `EIO`, for a private read, a
+    /// private write and a shared read alike
+    /// (`docs/notes/probes/probe-sigbus-eio.c`).
+    #[test]
+    fn a_failed_read_is_the_bus_error_and_a_short_one_is_not() {
+        // A read that returns bytes is progress, whatever the count.
+        assert_eq!(classify_read(Ok::<_, ()>(1)), PageRead::Bytes(1));
+        assert_eq!(
+            classify_read(Ok::<_, ()>(PAGE_SIZE)),
+            PageRead::Bytes(PAGE_SIZE)
+        );
+        // `Ok(0)` is the object ending inside this page: a legal short body
+        // whose tail reads zeros, and Linux raises no signal for it.
+        assert_eq!(classify_read(Ok::<_, ()>(0)), PageRead::Short);
+        // The failed read is a fact about the object, and not the same fact as
+        // `Ok(0)`. This pair is the whole bug: a `Failed` that read as `Short`
+        // would let a damaged page come back as a zero tail.
+        assert_eq!(classify_read(Err::<usize, _>(())), PageRead::Failed);
+        assert_ne!(classify_read(Err::<usize, _>(())), PageRead::Short);
     }
 }

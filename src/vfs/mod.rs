@@ -802,12 +802,12 @@ pub trait Inode: Send + Sync + core::any::Any {
     /// **Which filesystems can answer is the call's own rule, not a kernel
     /// one.** The man page says `RENAME_WHITEOUT` "requires support from the
     /// underlying filesystem", and the list is the filesystems that can store
-    /// an `i_rdev` - tmpfs and ext4 among them in Linux's implementation. Here
-    /// it is the reverse split, and the reason is honest: `RamDir` keeps the
-    /// number and `Ext4Ino` has nowhere to put it (`Inode::create` refuses a
-    /// device node there for that reason), so a whiteout on ext4 answers
-    /// `Unsupported` - the same refusal a `mknod` of one gets, which is what
-    /// "the filesystem does not support it" means.
+    /// an `i_rdev` - tmpfs and ext4 among them in Linux's implementation. Both
+    /// answer here: `RamDir` and `Ext4Ino` each keep the number and each has
+    /// its own `whiteout_rename`. Ext4 refused it while `Inode::create` refused
+    /// a device node there, and that stopped being true when `i_rdev` began to
+    /// be stored (item 372) - so this comment's old reason was stale for as
+    /// long as the feature it explained was missing (`docs/BUGS.md` BUG-008).
     ///
     /// The default refuses for a filesystem that cannot make the node at all.
     fn whiteout_rename(&self, a: &str, b: &str) -> VfsResult<()> {

@@ -97,6 +97,24 @@ pub enum FaultKind {
     /// `SIGSEGV`, which is the row `Page` already carries. The split is the
     /// object's, which is why the object answers it.
     ObjectEnd,
+    /// A page **inside** the object whose read failed: `SIGBUS` with `si_code`
+    /// `BUS_ADRERR`, the *same* record [`FaultKind::ObjectEnd`] carries.
+    ///
+    /// That equality is measured, not assumed. Linux 7.3.6, a FUSE volume
+    /// whose second page answers `EIO`: a private read, a private write and a
+    /// shared read all raise `SIGBUS` `si_code=2` at the page's address
+    /// (`docs/notes/probes/probe-sigbus-eio.c`). `BUS_OBJERR` (3) is real in
+    /// Linux's headers but is *not* the code a failed page read produces here,
+    /// and this tree's own comments had argued the opposite - which is why the
+    /// failed read used to be answered `SIGSEGV` (`docs/BUGS.md` BUG-001).
+    ///
+    /// It stays a separate kind from `ObjectEnd` even though the signal and
+    /// `si_code` are the same, because the two facts are different: one says
+    /// the object is shorter than the page, the other says the object is
+    /// damaged. If a future `si_code` tells them apart there is one place to
+    /// change, and until then a reader of the fault path is told which one
+    /// happened - the difference a `dmesg` line or a `strace` cannot show.
+    ReadFailed,
     /// A synchronous exception with no ABI signal of its own: `SIGSEGV`, code
     /// `SI_KERNEL`. This is the bucket a `#GP`/`#NP`/`#SS` and every class a
     /// port does not recognise land in, because a fault path that could fail to

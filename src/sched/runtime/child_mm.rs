@@ -390,6 +390,7 @@ pub(crate) fn populate_in(
             let frame = match object.page_at(index) {
                 crate::mm::vma::PageFetch::Frame(frame) => frame,
                 crate::mm::vma::PageFetch::BeyondEnd => return FaultAnswer::ObjectEnd,
+                crate::mm::vma::PageFetch::ReadFailed => return FaultAnswer::ReadFailed,
                 crate::mm::vma::PageFetch::Absent => return FaultAnswer::Refused,
             };
             // A *private* mapping of a frame-backed object is one copy per page,
@@ -500,6 +501,7 @@ pub fn resolve_anon_fault(virt: usize, write: bool) -> crate::hal::kernel::Fault
         // The object answered a fact about itself, and it is one the fault path
         // has to report rather than resolve: Linux raises `SIGBUS` here.
         Claim::BeyondEnd => crate::hal::kernel::FaultAnswer::ObjectEnd,
+        Claim::ReadFailed => crate::hal::kernel::FaultAnswer::ReadFailed,
         Claim::Populate => with_table(|t| populate_in(t, root, virt, write, false)),
     }
 }
@@ -579,9 +581,11 @@ enum Claim {
     },
     /// The page lies wholly past the end of the object: Linux's `SIGBUS`.
     BeyondEnd,
+    /// The page is inside the object and the read that would fill it failed:
+    /// the same `SIGBUS` as [`Claim::BeyondEnd`], from a different fact.
+    ReadFailed,
     /// Nothing was claimed and the object gave no opinion - an `Anon` page, no
-    /// VMA, a permission refusal, a failed read. Answer through
-    /// [`populate_in`] as before.
+    /// VMA, a permission refusal. Answer through [`populate_in`] as before.
     Populate,
 }
 
@@ -589,11 +593,12 @@ enum Claim {
 ///
 /// [`Claim::Frame`] when the fault names a page of a `Frames` mapping and the
 /// object produced one - the caller adopts it under the table borrow.
-/// [`Claim::BeyondEnd`] when the object says the page is past its own end, and
-/// [`Claim::Populate`] for every other case (an `Anon` page, no VMA, a
-/// permission refusal, a failed read), which the caller then answers through
-/// [`populate_in`] as before. The table is read here only long enough to learn
-/// *which* object and index to ask, which cannot park.
+/// [`Claim::BeyondEnd`] and [`Claim::ReadFailed`] when the object answered a
+/// fact about itself rather than produced a page, and [`Claim::Populate`] for
+/// every other case (an `Anon` page, no VMA, a permission refusal), which the
+/// caller then answers through [`populate_in`] as before. The table is read
+/// here only long enough to learn *which* object and index to ask, which
+/// cannot park.
 fn claim_object_page(root: usize, virt: usize, write: bool, force: bool) -> Claim {
     let page = pframe::align_down(virt, PAGE_SIZE);
     let Some((object, index, _prot, private)) = with_table(|t| {
@@ -633,6 +638,7 @@ fn claim_object_page(root: usize, virt: usize, write: bool, force: bool) -> Clai
             private,
         },
         crate::mm::vma::PageFetch::BeyondEnd => Claim::BeyondEnd,
+        crate::mm::vma::PageFetch::ReadFailed => Claim::ReadFailed,
         crate::mm::vma::PageFetch::Absent => Claim::Populate,
     }
 }
@@ -751,7 +757,7 @@ pub fn populate_user_page_at(root: usize, virt: usize, write: bool) -> bool {
         // fold: a kernel copy has no process to deliver a `SIGBUS` to, and
         // Linux's `process_vm_readv`/`/proc/<pid>/mem` answer `EFAULT` for a
         // page they cannot get - which is what `false` becomes at this door.
-        Claim::BeyondEnd | Claim::Populate => {
+        Claim::BeyondEnd | Claim::ReadFailed | Claim::Populate => {
             with_table(|t| populate_in(t, root, virt, write, false))
                 == crate::hal::kernel::FaultAnswer::Resolved
         }
@@ -775,7 +781,7 @@ pub fn populate_forced_page_at(root: usize, virt: usize, write: bool) -> bool {
             frame,
             private,
         } => adopt_claim(root, page, frame, private) == crate::hal::kernel::FaultAnswer::Resolved,
-        Claim::BeyondEnd | Claim::Populate => {
+        Claim::BeyondEnd | Claim::ReadFailed | Claim::Populate => {
             with_table(|t| populate_in(t, root, virt, write, true))
                 == crate::hal::kernel::FaultAnswer::Resolved
         }

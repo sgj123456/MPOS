@@ -1213,6 +1213,10 @@ extern "C" fn sync_impl(frame: *const u64) {
                     // is a copy loop or a bug - so this falls into the report
                     // below, which is what a kernel fault gets on this machine.
                     crate::hal::kernel::FaultAnswer::ObjectEnd => {}
+                    // The other fact about the same object: the page is in it
+                    // and the read failed. At EL1 there is no process to hand
+                    // a `SIGBUS` to either, so it reaches the same report.
+                    crate::hal::kernel::FaultAnswer::ReadFailed => {}
                     crate::hal::kernel::FaultAnswer::OutOfMemory => {
                         crate::hal::kernel::out_of_memory()
                     }
@@ -1945,6 +1949,10 @@ extern "C" fn el0_sync(frame: *mut UserFrame) -> u64 {
             // everything between - the stack growth, the report, the tracer's
             // stop - is the same work for both and only the signal differs.
             let mut object_end = false;
+            // The same position with a different fact: the page is in the
+            // object and its read failed (`docs/BUGS.md` BUG-001). The
+            // delivery below treats both as `SIGBUS`.
+            let mut read_failed = false;
             if class == EC_DATA_ABORT_EL0 || class == EC_INSTR_ABORT_EL0 {
                 if is_write && crate::hal::kernel::resolve_cow_fault(addr) {
                     return 0; // The COW page split; the instruction retries.
@@ -1954,6 +1962,7 @@ extern "C" fn el0_sync(frame: *mut UserFrame) -> u64 {
                     crate::hal::kernel::FaultAnswer::Resolved => return 0,
                     crate::hal::kernel::FaultAnswer::Refused => {}
                     crate::hal::kernel::FaultAnswer::ObjectEnd => object_end = true,
+                    crate::hal::kernel::FaultAnswer::ReadFailed => read_failed = true,
                     // The machine, not the address: no frame for this process's
                     // own page. Linux's measured answer is the OOM kill
                     // (`docs/notes/` §8.0); the `EXCEPTION: synchronous` halt
@@ -2005,6 +2014,8 @@ extern "C" fn el0_sync(frame: *mut UserFrame) -> u64 {
             // whose meaning this port does not claim to know.
             let kind = if object_end {
                 crate::hal::kernel::FaultKind::ObjectEnd
+            } else if read_failed {
+                crate::hal::kernel::FaultKind::ReadFailed
             } else {
                 match class {
                     EC_DATA_ABORT_EL0 | EC_INSTR_ABORT_EL0 => crate::hal::kernel::FaultKind::Page,

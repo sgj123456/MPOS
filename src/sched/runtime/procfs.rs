@@ -1418,6 +1418,22 @@ pub fn robust_head() -> usize {
     })
 }
 
+/// The same head, read for **another** task.
+///
+/// `get_robust_list(pid)` names any task its caller can see - a sibling thread's
+/// tid is the ordinary case, and the reason the head is per-task: a libc
+/// registers one per thread. `None` is a slot with no live task, which the
+/// caller answers `ESRCH`.
+pub fn robust_head_of(slot: crate::sched::TaskId) -> Option<usize> {
+    with_table(|t| {
+        t.tasks
+            .get(slot.0)
+            .and_then(Option::as_ref)
+            .filter(|task| !task.exited)
+            .map(|task| task.robust_head.load(core::sync::atomic::Ordering::Relaxed))
+    })
+}
+
 /// Record the robust-futex list head from `set_robust_list` on the running
 /// **task**. The list is the thread's, not the group's: a libc registers one
 /// per thread and the exit walk follows the dying one's own.

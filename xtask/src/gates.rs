@@ -1207,8 +1207,9 @@ pub struct BugRow {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StaleAnchor {
     pub id: String,
-    /// The `file:line` the row pointed at.
+    /// The file the row pointed at.
     pub file: String,
+    /// Kept for the report's shape; anchors are phrases now, not positions.
     pub line: usize,
     /// The reason it no longer holds: the file is gone, the line is past the
     /// end, or the words moved away from it.
@@ -1239,11 +1240,11 @@ pub struct UnanchoredBug {
 /// - an **ID appears once** across the whole file (a duplicate is two rows that
 ///   will diverge, and a commit message naming `BUG-004` then means whichever
 ///   row a grep finds first);
-/// - an **open row** (one not in the `Fixed` section) carries a `file:line`
-///   anchor and that file exists with at least that many lines;
-/// - the anchored line, or the two lines around it, still carries a word the
-///   row's own `What is broken` cell shares - so an anchor that slid away is
-///   caught rather than silently pointing at unrelated code;
+/// - an **open row** (one not in the `Fixed` section) carries a
+///   `file:'a phrase'` anchor, that file exists, and it still contains the
+///   phrase - so an anchor whose sentence the code no longer says is caught
+///   rather than silently pointing at unrelated code. A phrase survives an edit
+///   that moves its line; the line number it used to carry did not;
 /// - every row is in one of the four order buckets, so nothing is listed
 ///   without a decision about when.
 pub fn bug_registry(root: &Path) -> Result<(Vec<UnanchoredBug>, Vec<StaleAnchor>, Vec<BugRow>)> {
@@ -1309,79 +1310,58 @@ pub fn bug_registry(root: &Path) -> Result<(Vec<UnanchoredBug>, Vec<StaleAnchor>
         // anything colon-bearing picks the evidence column, which names a
         // `docs/notes/` path and parses as a line number nowhere.
         let anchor = cells.last().cloned().unwrap_or_default();
-        let at = anchor.replace('`', "");
-        // Two legitimate non-`file:line` anchors: the registry's own row (a
-        // defect whose only evidence is this file's text), and a **decision**
-        // row, which has no defect to point at - its own ID prefix and the
-        // section it sits in say so.
+        // Strip the **outer** code span only: the phrase itself may contain a
+        // backtick (`u_hwdebug_state`, `/sys/class/drm`), and a blanket
+        // replace would search for a phrase the file never had.
+        let at = anchor.trim().trim_matches('`').trim().to_string();
+        // Two legitimate non-anchored rows: one whose only evidence is this
+        // file's own text, and an empty cell (the decision table, which the
+        // header check above already keeps out).
         if at.starts_with("docs/BUGS.md") || at.is_empty() {
             continue;
         }
-        let Some((file, line_no)) = at.rsplit_once(':') else {
+        // The anchor is **`file:'a phrase'`**, not `file:line`. A line number
+        // is a number that ages: adding forty lines to `task.rs` for the
+        // robust-list walk moved two anchors here twice in one session, and
+        // every such slide blocked a measurement run. A phrase has no
+        // position, so it cannot slide - and "does the file still say the
+        // thing the row says" is the question the gate was always trying to
+        // ask.
+        // `file:'a phrase'`: split on the **first** colon, because the phrase
+        // may itself contain one (`SNDCTL_DSP_STEREO: ...`).
+        let Some((file, phrase)) = at.split_once(':') else {
             unanchored.push(UnanchoredBug {
                 id,
                 line: n,
-                why: format!("`{at}` is not a `file:line` anchor"),
+                why: format!("`{at}` is not a `file:a phrase` anchor"),
             });
             continue;
         };
-        if file == "docs/BUGS.md" {
-            continue; // a row anchored to the registry itself is honest
+        let phrase = phrase.trim().trim_matches('\'').trim();
+        if phrase.is_empty() {
+            unanchored.push(UnanchoredBug {
+                id,
+                line: n,
+                why: "the anchor names a file but no phrase".to_string(),
+            });
+            continue;
         }
-        let file_no: usize = match line_no.trim().parse() {
-            Ok(v) => v,
-            Err(_) => {
-                unanchored.push(UnanchoredBug {
-                    id,
-                    line: n,
-                    why: format!("`{at}` is not a line number"),
-                });
-                continue;
-            }
-        };
         let target = root.join(file);
         let Ok(text) = fs::read_to_string(&target) else {
             stale.push(StaleAnchor {
                 id,
                 file: file.to_string(),
-                line: file_no,
+                line: 0,
                 why: "the file is gone".to_string(),
             });
             continue;
         };
-        let lines: Vec<&str> = text.lines().collect();
-        if file_no == 0 || file_no > lines.len() {
+        if !text.contains(phrase) {
             stale.push(StaleAnchor {
                 id,
                 file: file.to_string(),
-                line: file_no,
-                why: format!("the file has {} lines", lines.len()),
-            });
-            continue;
-        }
-        // The anchor's own neighbourhood must still carry a distinctive word
-        // from the row's `What is broken` cell - a bad line number that lands
-        // on unrelated code is the failure this catches.
-        let subject = cells.first().cloned().unwrap_or_default();
-        let window = |at: usize, radius: usize| -> String {
-            let lo = at.saturating_sub(radius).max(1);
-            let hi = (at + radius).min(lines.len());
-            lines[lo - 1..hi].join(" ")
-        };
-        let near = window(file_no, 2);
-        let common = subject
-            .split(|c: char| !c.is_alphanumeric() && c != '_')
-            .filter(|w| w.len() >= 5)
-            .any(|w| near.contains(w));
-        if !common {
-            stale.push(StaleAnchor {
-                id,
-                file: file.to_string(),
-                line: file_no,
-                why: format!(
-                    "`{}` no longer names the defect at that line",
-                    subject.chars().take(60).collect::<String>()
-                ),
+                line: 0,
+                why: format!("`{phrase}` is not in the file"),
             });
         }
     }
@@ -2360,7 +2340,12 @@ mod forbidden_shape_tests {
 
     /// The registry's own four failures, each its own case - because a check
     /// that cannot tell a stale anchor from a real one agrees with itself and
-    /// pins nothing (the lesson the gate module's header states).
+    /// pins nothing (the gate module's header states).
+    ///
+    /// The anchors are `file:'a phrase'`. The fourth case is the reason for the
+    /// shape: `BUG-001`'s phrase sits on line 2 of a three-line file, and a file
+    /// that grew a line above it would have staled a `file:2` anchor while the
+    /// sentence it names is untouched.
     #[test]
     fn a_registry_row_is_judged_by_its_anchor() {
         let bugs = "\
@@ -2368,11 +2353,12 @@ mod forbidden_shape_tests {
 
 | ID | What | Evidence | Fix order | Anchor |
 |---|---|---|---|---|
-| `BUG-001` | A mapped page whose read fails is SIGSEGV | e | now | `src/a.rs:2` |
-| `BUG-002` | Something gone | e | next | `src/missing.rs:1` |
-| `BUG-003` | A word that is not there | e | next | `src/a.rs:1` |
-| `BUG-004` | Duplicated row | e | now | `src/a.rs:2` |
-| `BUG-004` | And its twin | e | now | `src/a.rs:2` |
+| `BUG-001` | A mapped page whose read fails is SIGSEGV | e | now | `src/a.rs:'read fails is SIGSEGV'` |
+| `BUG-002` | Something gone | e | next | `src/missing.rs:'a phrase'` |
+| `BUG-003` | A word that is not there | e | next | `src/a.rs:'a sentence nobody wrote'` |
+| `BUG-004` | Duplicated row | e | now | `src/a.rs:'read fails is SIGSEGV'` |
+| `BUG-004` | And its twin | e | now | `src/a.rs:'read fails is SIGSEGV'` |
+| `BUG-005` | An anchor with no phrase | e | now | `src/a.rs` |
 
 ## Fixed
 
@@ -2383,18 +2369,23 @@ mod forbidden_shape_tests {
             ("docs/BUGS.md", bugs),
             (
                 "src/a.rs",
-                "// the header\n// a mapped page whose read fails is SIGSEGV\n",
+                "// a line inserted above says nothing\n// a mapped page whose read fails is SIGSEGV\n// and one below\n",
             ),
         ]);
         let (unanchored, stale, rows) = bug_registry(&dir).unwrap();
         let _ = fs::remove_dir_all(&dir);
-        // BUG-001 is clean; BUG-002 points at a missing file; BUG-003 points at
-        // a line that does not name its defect; BUG-004 is listed twice.
-        assert_eq!(rows.len(), 5, "every row is counted, fixed ones included");
+        // BUG-001 is clean (its phrase is present though the line moved);
+        // BUG-002 points at a missing file; BUG-003 quotes a sentence the file
+        // never says; BUG-004 is listed twice; BUG-005 names no phrase.
+        assert_eq!(rows.len(), 6, "every row is counted, fixed ones included");
         assert!(stale.iter().any(|s| s.id == "BUG-002"), "{stale:?}");
         assert!(stale.iter().any(|s| s.id == "BUG-003"), "{stale:?}");
         assert!(
             unanchored.iter().any(|u| u.id == "BUG-004"),
+            "{unanchored:?}"
+        );
+        assert!(
+            unanchored.iter().any(|u| u.id == "BUG-005"),
             "{unanchored:?}"
         );
         assert!(

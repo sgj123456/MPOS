@@ -496,9 +496,10 @@ instruction). Four layouts - no file behind the source, an unaligned bias,
 `p_offset` incongruent with `p_vaddr` modulo the page size, segments sharing a
 page - keep the eager fill, which remains the honest load for a bytes-backed
 source that cannot be read again. A failed page read faults in the program
-(`SIGSEGV`; Linux's `SIGBUS`/`BUS_OBJERR` kind is a named gap), not at the
-call. Both machines run it, and no capability word decides it: what makes a lazy
-image safe is the transport's own progress. The second machine's lazy image
+(`SIGBUS`/`BUS_ADRERR`, measured on Linux 7.3.6 and answered since
+`docs/BUGS.md` BUG-001 closed), not at the call. Both machines run it, and no
+capability word decides it: what makes a lazy image safe is the transport's own
+progress. The second machine's lazy image
 first wedged a lane because its parked MMIO claim wait could sleep for the
 machine's life; the wait is now bounded by the clock and re-registers before
 every sleep (`docs/notes/07-device-drivers.md` §7 R.9's last open tail), so a

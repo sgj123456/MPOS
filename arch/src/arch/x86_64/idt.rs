@@ -1139,6 +1139,9 @@ extern "C" fn rust_page_fault(frame: *mut TrapRegs, code: u64) {
     // - the stack growth, the report, the tracer's stop - is the same work for
     // both, and only the signal differs.
     let mut object_end = false;
+    // A page inside the object whose read failed: the same `SIGBUS` delivery
+    // as an object end, and a different fact (`docs/BUGS.md` BUG-001).
+    let mut read_failed = false;
     if user_address {
         match crate::hal::kernel::resolve_anon_fault(
             addr,
@@ -1147,6 +1150,7 @@ extern "C" fn rust_page_fault(frame: *mut TrapRegs, code: u64) {
             crate::hal::kernel::FaultAnswer::Resolved => return,
             crate::hal::kernel::FaultAnswer::Refused => {}
             crate::hal::kernel::FaultAnswer::ObjectEnd => object_end = true,
+            crate::hal::kernel::FaultAnswer::ReadFailed => read_failed = true,
             crate::hal::kernel::FaultAnswer::OutOfMemory => crate::hal::kernel::out_of_memory(),
         }
     }
@@ -1164,7 +1168,7 @@ extern "C" fn rust_page_fault(frame: *mut TrapRegs, code: u64) {
         // Not for an object end: the page is legitimately absent, the process is
         // about to be handed the signal that says so, and the table dump would
         // be noise about a page nobody expected to be there.
-        if !object_end {
+        if !object_end && !read_failed {
             // The general registers, copied out before the delivery tail can
             // rewrite the block. The crash this report was last read for
             // faulted inside ld-musl on `mov rcx,[r11+0x10]` with `r11 =
@@ -1207,6 +1211,8 @@ extern "C" fn rust_page_fault(frame: *mut TrapRegs, code: u64) {
         // bytes instead (`docs/notes/` §6.160).
         let kind = if object_end {
             crate::hal::kernel::FaultKind::ObjectEnd
+        } else if read_failed {
+            crate::hal::kernel::FaultKind::ReadFailed
         } else {
             crate::hal::kernel::FaultKind::Page
         };

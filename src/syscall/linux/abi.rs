@@ -3530,20 +3530,12 @@ pub(crate) fn handle_set_robust_list(args: [usize; crate::syscall::ARG_COUNT]) -
 /// `get_robust_list(pid, head, len)` — the read half of the robust-futex list.
 ///
 /// Answers the head `set_robust_list` registered (and the size Linux pins, 24).
-/// `pid` of 0 or the caller's own tgid names the running process; another pid
-/// whose list this door does not reach answers `ESRCH`, the same way
-/// `prlimit64` treats one it will not reach. A **thread**'s head is per-task
-/// (`Task.robust_head`'s comment), so a sibling asking for it is that thread's
-/// business rather than the leader's.
-///
-/// Named divergence, and it is one sentence: this door resolves only "myself".
-/// A `get_robust_list(sibling_tid)` is `ESRCH` where Linux hands the sibling
-/// head back, and a worker naming its **leader** is answered with the
-/// *caller's* own head rather than the leader's. Nothing in this image calls it
-/// that way: the registration the exit walk depends on is `set_robust_list`'s,
-/// and that one is per task already. Closing it needs the same "which task does
-/// this number name" resolution every pid-taking door uses, applied to the
-/// head read as well as the liveness check.
+/// The head is **per task** (`Task.robust_head`'s comment): a libc registers one
+/// list per thread, so `pid` names whichever thread's list is wanted. `0`
+/// names the caller's group leader (Linux's `get_robust_list(0)`), and any
+/// other number is resolved in the caller's namespace - a sibling's tid is
+/// served, and a number that names no live task answers `ESRCH`, the same way
+/// `prlimit64` treats one it will not reach.
 pub(crate) fn handle_get_robust_list(args: [usize; crate::syscall::ARG_COUNT]) -> isize {
     let (pid, head_out, len_out) = (args[0] as i32, args[1], args[2]);
     #[cfg(not(target_os = "none"))]
@@ -3553,15 +3545,27 @@ pub(crate) fn handle_get_robust_list(args: [usize; crate::syscall::ARG_COUNT]) -
     // asking about *itself* - `get_robust_list(getpid(), ..)`,
     // `fgetaffinity(getpid(), ..)` - has to have that 1 resolved back to the
     // slot rather than compared against one.
+    //
+    // **The number is resolved, not compared.** It used to be asked "is this
+    // my tgid?" only, so a sibling thread's tid - the case the per-task head
+    // exists for - answered `ESRCH`, and a worker naming its *leader* was handed
+    // the *caller's* head (`docs/BUGS.md` BUG-002). Every pid-taking door
+    // resolves through `resolve_pid`; this one now does too.
     #[cfg(target_os = "none")]
-    let is_self =
-        pid == 0 || crate::sched::resolve_pid(pid as i64) == Some(crate::sched::current_tgid());
+    let target = {
+        if pid == 0 {
+            Some(crate::sched::current_tgid())
+        } else {
+            crate::sched::resolve_pid(pid as i64)
+        }
+    };
     // A host build has no processes, so every request is the current one.
     #[cfg(not(target_os = "none"))]
-    let is_self = true;
-    if !is_self {
-        return err::ESRCH;
-    }
+    let target: Option<crate::sched::TaskId> = None;
+    // The host branch above reads no head through it: every request is the
+    // current one and the head is `sched::robust_head()`'s.
+    #[cfg(not(target_os = "none"))]
+    let _ = &target;
     // Both output pointers must name somewhere to write. `buffer_ok` does not
     // refuse null on its own (the machine build's user-range check passes a
     // null, which is not a user address), so - like `PR_GET_NAME` - the null is
@@ -3573,6 +3577,12 @@ pub(crate) fn handle_get_robust_list(args: [usize; crate::syscall::ARG_COUNT]) -
     {
         return err::EFAULT;
     }
+    #[cfg(target_os = "none")]
+    let head = match target.and_then(crate::sched::robust_head_of) {
+        Some(head) => head,
+        None => return err::ESRCH,
+    };
+    #[cfg(not(target_os = "none"))]
     let head = crate::sched::robust_head();
     unsafe {
         (head_out as *mut usize).write_unaligned(head);
