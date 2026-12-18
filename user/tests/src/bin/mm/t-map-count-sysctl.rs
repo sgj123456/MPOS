@@ -187,14 +187,76 @@ fn main() {
     // allocator's request is refused (measured: `memory allocation of 32 bytes
     // failed`, exit 134). The ceiling is put back first, then the evidence is
     // written out.
+    // **A split is not an addition, and at the ceiling it still succeeds.**
+    // Measured on Linux 7.3.6 (`docs/notes/probes/probe-split-limit.c`): with
+    // `max_map_count` reached, `mprotect` of one page inside a two-page range
+    // answered `0`. That is BUG-013's counterexample: a kernel whose clip
+    // needed a heap node it could not get would either answer `ENOMEM` where
+    // Linux answers success, or reach the infallible allocator and stop the
+    // machine - and the second is the one a program cannot even report.
+    //
+    // The subject is taken **before** the fill, because at the ceiling no new
+    // page can be added; the split happens after it, so the table really is at
+    // its limit when the clip runs.
+    // A **three**-page run, and the hole goes in the middle: a mid-run hole
+    // is the only shape that turns one description into *two*. A hole at an
+    // end trims the description instead (one node out, one back in), which
+    // needs no second slot - measured, a first draft holed the first page and
+    // the counterfactual below stayed green because of it.
+    let split_start = map_page(libc::PROT_READ | libc::PROT_WRITE);
+    if let Ok(p) = split_start {
+        let more = unsafe {
+            libc::mmap(
+                p.cast::<u8>().wrapping_add(PAGE).cast(),
+                2 * PAGE,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED,
+                -1,
+                0,
+            )
+        };
+        if more == libc::MAP_FAILED {
+            unsafe { libc::munmap(p, PAGE) };
+            // The subject could not be built: the claim below reads this as a
+            // refusal, and `split_ok`'s message says which.
+        }
+        // One description of three pages: they abut and share permissions.
+        // Nothing is unmapped yet - the split is the claim, below.
+    }
+
     let mut recent = [std::ptr::null_mut::<libc::c_void>(); 64];
     let (mapped, refusal) = map_until_refused(LOWERED + 512, &mut recent);
+    // **The split runs here, while the table is genuinely full.** It is the
+    // one act that must be done before any slot is given back, and nothing is
+    // formatted while it runs: at the ceiling the process's own heap cannot
+    // grow, and the first `format!` would abort (the hazard above). So the
+    // answer is kept as a bool and reported after the headroom returns.
+    let split_rc = match split_start {
+        Ok(p) => {
+            // The middle page of three: what is left is two descriptions,
+            // which is the pair a table at its ceiling has no spare slot for.
+            unsafe { libc::mprotect(p.cast::<u8>().add(PAGE).cast(), PAGE, libc::PROT_NONE) }
+        }
+        Err(_) => -1,
+    };
+    if let Ok(p) = split_start {
+        unsafe { libc::munmap(p, 3 * PAGE) };
+    }
     // Give the allocator its headroom back before a single word is formatted.
     for p in recent.iter() {
         if !p.is_null() {
             unsafe { libc::munmap(*p, PAGE) };
         }
     }
+    let split_ok = split_rc == 0;
+    r.check(
+        &format!(
+            "a split at the ceiling succeeds, as Linux's does (mprotect answered {})",
+            split_rc
+        ),
+        split_ok,
+    );
+
     let restore = original.unwrap_or(LINUX_DEFAULT);
     let restored = write_ceiling(&restore.to_string());
     let rows = map_rows().unwrap_or(0);

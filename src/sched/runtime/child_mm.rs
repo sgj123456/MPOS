@@ -12,6 +12,7 @@ use crate::sync::spin::{RefLock, SpinLock};
 
 use super::task::{ChildKind, STACK_GROWTH_SLACK, Table, WaitFor, current};
 use crate::hal;
+use crate::mm::heap::DescriptionRoom;
 use crate::mm::vm::{MapFlags, Mapping};
 use crate::mm::{self, PAGE_SIZE, pframe};
 use crate::sched::policy::{Priority, TaskId};
@@ -954,13 +955,26 @@ pub(crate) fn current_mm() -> Arc<Mm> {
     with_table(|t| Arc::clone(&t.task(t.space_owner(t.cur())).mm))
 }
 
+/// Reserve room for one description the current process is about to insert,
+/// or answer `ENOMEM` - Linux's own answer, and not the infallible allocator's
+/// (`docs/BUGS.md` BUG-013).
+pub fn reserve_description() -> Result<DescriptionRoom, isize> {
+    crate::mm::description_room().ok_or(crate::err::ENOMEM)
+}
+
+/// Reserve the room a **split** will need - two nodes, because a description
+/// is clipped at both ends at most.
+pub fn reserve_split() -> Result<DescriptionRoom, isize> {
+    crate::mm::description_rooms(2).ok_or(crate::err::ENOMEM)
+}
+
 /// Record a private anonymous mapping of `virt..virt + len`.
 ///
 /// Nothing is allocated: the address space is the whole of the mapping, and the
 /// frames arrive as the program touches them. `flags` is what each page will be
 /// mapped with, and what an access is checked against.
-pub fn map_anon(virt: usize, len: usize, flags: MapFlags) {
-    map_anon_named(virt, len, flags, None);
+pub fn map_anon(virt: usize, len: usize, flags: MapFlags, room: DescriptionRoom) {
+    map_anon_named(virt, len, flags, None, room);
 }
 
 /// [`map_anon`] with the name `/proc/<pid>/maps` prints for the range.
@@ -972,11 +986,20 @@ pub fn map_anon(virt: usize, len: usize, flags: MapFlags) {
 /// independent, which is why the name cannot be inferred from the kind: an
 /// unnamed `MAP_ANONYMOUS` range is the same kind of memory and has no name at
 /// all.
-pub fn map_anon_named(virt: usize, len: usize, flags: MapFlags, name: Option<Arc<str>>) {
+pub fn map_anon_named(
+    virt: usize,
+    len: usize,
+    flags: MapFlags,
+    name: Option<Arc<str>>,
+    room: DescriptionRoom,
+) {
     if len == 0 {
         return;
     }
-    current_mm().vma_insert(Vma::new(virt, virt + len, flags, VmaKind::Anon).named(name));
+    current_mm().vma_insert(
+        Vma::new(virt, virt + len, flags, VmaKind::Anon).named(name),
+        room,
+    );
 }
 
 /// Record a mapping of `virt..virt + len` backed by `inode`'s own frames,
@@ -990,6 +1013,13 @@ pub fn map_anon_named(virt: usize, len: usize, flags: MapFlags, name: Option<Arc
 /// what that file prints for this line, resolved from the descriptor *now*
 /// because resolving it later means walking the filesystem tree (see
 /// [`crate::vfs::File::display_name`]).
+// The arguments are the mapping's own facts, each one a field of the call
+// that asked for it: an address, a length, permissions, the object, its offset,
+// whether it is shared, the name `maps` prints, and the room this insert
+// reserved. Bundling them would be a private dialect of a shape the uapi
+// already states flatly (AGENTS.md §3) - the same reason `proc.rs` allows it
+// on the handlers that copy a struct in or out.
+#[allow(clippy::too_many_arguments)]
 pub fn map_frames(
     virt: usize,
     len: usize,
@@ -998,6 +1028,7 @@ pub fn map_frames(
     offset: usize,
     shared: bool,
     name: Option<Arc<str>>,
+    room: DescriptionRoom,
 ) {
     if len == 0 {
         return;
@@ -1014,6 +1045,7 @@ pub fn map_frames(
             },
         )
         .named(name),
+        room,
     );
 }
 
@@ -1035,7 +1067,11 @@ pub fn munmap_user(virt: usize, len: usize) -> Result<(), isize> {
     if current_mm().sealed_within(virt, end) {
         return Err(crate::err::EPERM);
     }
-    current_mm().vma_remove_range(virt, end);
+    // The split's room, asked **before** anything is released: clip the run
+    // without it and the table would describe a range whose frames are gone
+    // (`docs/BUGS.md` BUG-013's second half).
+    let room = current_mm().reserve_split()?;
+    current_mm().vma_remove_range(virt, end, room);
     current_mm().forget_ranges(virt, end);
     release_user_frames(unmap_user(virt, len));
     Ok(())
@@ -1085,7 +1121,8 @@ pub fn protect_user_range(virt: usize, len: usize, flags: MapFlags) -> Result<()
     if current_mm().sealed_within(virt, end) {
         return Err(crate::err::EPERM);
     }
-    current_mm().vma_set_prot(virt, end, flags);
+    let room = current_mm().reserve_split()?;
+    current_mm().vma_set_prot(virt, end, flags, room);
     current_mm().reprot_ranges(virt, end, flags);
     protect_user(virt, len, flags);
     Ok(())
@@ -1520,11 +1557,30 @@ pub fn mapping_span_at(addr: usize) -> Option<(alloc::string::String, usize, usi
 /// must not free them on the way out: lifting a `PROT_NONE` description through
 /// the page-table half used to hand its untouched pages to the allocator while
 /// the PTE stayed live (`NOTES.md` §15.18).
-pub fn take_vmas(virt: usize, len: usize) -> Vec<Vma> {
+pub fn take_vmas(virt: usize, len: usize, room: DescriptionRoom) -> Result<Vec<Vma>, isize> {
     if len == 0 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    current_mm().vma_lift_range(virt, virt.saturating_add(len))
+    Ok(current_mm().vma_lift_range(virt, virt.saturating_add(len), room))
+}
+
+/// How many descriptions `virt..virt + len` would hand back if they were
+/// lifted - the count `mremap`'s move has to reserve **before** it lifts one.
+///
+/// The lift itself is one `with_table` borrow, so the door cannot ask this
+/// after it: a reinsert that finds no node would leave the mapping described
+/// by nothing while its pages had already moved (`docs/BUGS.md` BUG-013).
+pub fn lift_count(virt: usize, len: usize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let mm = current_mm();
+    crate::sync::irq::with(|cs| {
+        mm.vmas
+            .borrow(cs)
+            .borrow()
+            .overlapping_len(virt, virt.saturating_add(len))
+    })
 }
 
 /// Whether this process already holds as many descriptions as Linux's own
@@ -1690,22 +1746,27 @@ pub fn shm_attachment_count(id: u64) -> usize {
 /// so this is [`VmaTable::insert_present`]'s case: the description may fold
 /// into an abutting neighbour, but the merge must not go through the path
 /// that frees pages beside it (`NOTES.md` §15.18).
-pub fn insert_vma(virt: usize, end: usize, flags: MapFlags, kind: VmaKind) {
+pub fn insert_vma(virt: usize, end: usize, flags: MapFlags, kind: VmaKind, room: DescriptionRoom) {
     if virt >= end {
         return;
     }
-    current_mm().vma_insert_present(Vma::new(virt, end, flags, kind));
+    current_mm().vma_insert_present(Vma::new(virt, end, flags, kind), room);
 }
 
 /// Claim `virt..virt + len` for anonymous memory without disturbing what is
 /// already there: the shape a heap growth wants, where a guard page a libc
 /// mapped inside the range must survive. The claim is append-only
 /// ([`VmaTable::insert_present`]) for the same reason `brk`'s own tail is.
-pub fn claim_anon_gaps(virt: usize, len: usize, flags: MapFlags) {
+pub fn claim_anon_gaps(virt: usize, len: usize, flags: MapFlags) -> Result<(), isize> {
     let mm = current_mm();
     for (start, end) in mm.vma_gaps(virt, virt.saturating_add(len)) {
-        mm.vma_insert_present(Vma::new(start, end, flags, VmaKind::Anon));
+        // One description per gap, each its own node: a gap that cannot be
+        // described is `ENOMEM`, which is what Linux answers for a growth the
+        // table has no room for.
+        let room = mm.reserve_description()?;
+        mm.vma_insert_present(Vma::new(start, end, flags, VmaKind::Anon), room);
     }
+    Ok(())
 }
 
 /// `brk(addr)` — per-task program break (heap end).
@@ -1719,9 +1780,109 @@ pub fn claim_anon_gaps(virt: usize, len: usize, flags: MapFlags) {
 /// free. That is not a nicety: a libc may put a guard page inside the range the
 /// break covers - musl's mallocng maps `PROT_NONE` over the first page of a
 /// freshly grown heap - and the break still has to move past it.
+/// What a `brk` call will do to the VMA table, read **without** borrowing it
+/// for a write.
+///
+/// The plan exists so [`brk`] can reserve the description nodes it will need
+/// before it enters `with_table` - an allocation inside that borrow re-enters
+/// a borrowed table (`docs/BUGS.md` BUG-013). It reads the same questions the
+/// body asks, in the same order, and answers only the shape: a refused break,
+/// one that changes nothing, a shrink (which clips the tail into two halves)
+/// or a grow with the number of gaps it will claim.
+enum BrkPlan {
+    /// The body would refuse with this errno, before touching anything.
+    Refuse(isize),
+    /// Nothing to do: `addr == 0` (a read of the break), a kernel task, a
+    /// break already where the caller asked for it.
+    Idle,
+    /// The break moves down: the tail above it loses its description, and the
+    /// clip can split it in two.
+    Shrink,
+    /// The break moves up, claiming this many descriptions for the gaps the
+    /// new pages fall in.
+    Grow { gaps: usize },
+}
+
+fn brk_plan(addr: usize) -> BrkPlan {
+    use crate::mm::pframe::PAGE_SIZE;
+
+    let id = current();
+    // A read of the table, not a write: no description and no frame is
+    // touched here, so the borrow is the ordinary one - what must not happen
+    // inside it is an *allocation*, and this asks for none.
+    let (base, pages, space) = with_table(|t| {
+        let task = t.task(id);
+        (task.brk_base, task.brk_pages, task.space.is_some())
+    });
+    // A kernel task has no break at all, and `addr == 0` is Linux's "read
+    // the break", neither of which changes a description.
+    if !space || base == 0 || addr == 0 {
+        return BrkPlan::Idle;
+    }
+    let needed = if addr > base {
+        (addr - base).div_ceil(PAGE_SIZE)
+    } else {
+        0
+    };
+    let frontier = base + needed * PAGE_SIZE;
+    if frontier >= crate::mm::elf::MMAP_BASE {
+        return BrkPlan::Refuse(crate::err::ENOMEM);
+    }
+    if needed == pages {
+        return BrkPlan::Idle;
+    }
+    if needed < pages {
+        return BrkPlan::Shrink;
+    }
+    // The body refuses a growth that walks into a description somebody else
+    // placed; it asks `vma_range_free` for the *new* span, which is a read.
+    let grown = base + pages * PAGE_SIZE;
+    let gaps = if grown > frontier {
+        0
+    } else {
+        current_mm().vma_gaps(grown, frontier).len()
+    };
+    BrkPlan::Grow { gaps }
+}
+
 pub fn brk(addr: usize) -> isize {
     use crate::mm::pframe::PAGE_SIZE;
     use crate::mm::vm::MapFlags;
+
+    // The description room this call will need is taken **before** the table
+    // is borrowed: an allocation inside `with_table` re-enters a borrowed
+    // table, and the answer to "no node" there is the infallible allocator,
+    // which stops the machine (`docs/BUGS.md` BUG-013).
+    //
+    // What is reserved is what the body will *insert*: a shrink clips the tail
+    // (a split, two nodes), and a grow claims one node per gap between the old
+    // break and the new one. `brk` reads that plan without touching anything,
+    // so a break it would refuse is refused before a node is spent.
+    let plan = brk_plan(addr);
+    let mut rooms = alloc::vec::Vec::new();
+    match plan {
+        BrkPlan::Refuse(e) => return e,
+        BrkPlan::Idle => {}
+        BrkPlan::Shrink => match reserve_split() {
+            Ok(room) => rooms.push(room),
+            Err(e) => return e,
+        },
+        BrkPlan::Grow { gaps } => {
+            for _ in 0..gaps {
+                match reserve_description() {
+                    Ok(room) => rooms.push(room),
+                    Err(e) => return e,
+                }
+            }
+        }
+    }
+    // Split the reservation into the two shapes the body consumes: a shrink
+    // takes the split's pair, a growth takes one per gap.
+    let mut split_room = None;
+    let mut grow_rooms = rooms;
+    if matches!(plan, BrkPlan::Shrink) {
+        split_room = grow_rooms.pop();
+    }
 
     let id = current();
     with_table(|t| {
@@ -1780,7 +1941,12 @@ pub fn brk(addr: usize) -> isize {
             // longer the process's past the new break, so `munmap`/`madvise`
             // and a later `fork` must not see it there. The range is the tail
             // above the break, which is where a `brk` shrink always cuts.
-            task.mm.vma_remove_range(frontier, grown_to);
+            // `brk_plan` said `Shrink`, so the split's room is in hand; a
+            // missing one would be the plan disagreeing with the body.
+            let Some(room) = split_room else {
+                return crate::err::ENOMEM;
+            };
+            task.mm.vma_remove_range(frontier, grown_to, room);
             let dropped = match task.space.as_mut() {
                 Some(space) => space.unmap(frontier, grown_to - frontier),
                 None => alloc::vec::Vec::new(),
@@ -1849,12 +2015,23 @@ pub fn brk(addr: usize) -> isize {
         // (`NOTES.md` §15.18).
         if frontier > grown_to {
             for (start, end) in task.mm.vma_gaps(grown_to, frontier) {
-                task.mm.vma_insert_present(Vma::new(
-                    start,
-                    end,
-                    MapFlags::READ | MapFlags::WRITE | MapFlags::USER,
-                    VmaKind::Anon,
-                ));
+                let room = match grow_rooms.pop() {
+                    Some(room) => room,
+                    // The plan reserved one per gap, and the body finds no
+                    // more gaps than the plan did: a missing room is a plan
+                    // that disagrees with the body, which is a bug rather
+                    // than a memory condition.
+                    None => return crate::err::ENOMEM,
+                };
+                task.mm.vma_insert_present(
+                    Vma::new(
+                        start,
+                        end,
+                        MapFlags::READ | MapFlags::WRITE | MapFlags::USER,
+                        VmaKind::Anon,
+                    ),
+                    room,
+                );
             }
         }
 
@@ -3111,36 +3288,76 @@ impl Mm {
         crate::sync::irq::with(|cs| self.vmas.borrow(cs).borrow().len())
     }
 
-    pub(crate) fn vma_insert(&self, vma: Vma) {
+    /// Reserve the room a `mmap`-shaped add will need, **before** the table is
+    /// touched.
+    ///
+    /// `Ok` when the machine can serve it; `Err(ENOMEM)` when it cannot, which
+    /// is Linux's own answer and is *not* the same as the infallible
+    /// allocator's, which ends the machine (`docs/BUGS.md` BUG-013).
+    pub(crate) fn reserve_description(&self) -> Result<DescriptionRoom, isize> {
+        crate::mm::description_room().ok_or(crate::err::ENOMEM)
+    }
+
+    /// The room a **split** will need: two nodes, because one description is
+    /// clipped at both ends at most.
+    pub(crate) fn reserve_split(&self) -> Result<DescriptionRoom, isize> {
+        crate::mm::description_rooms(2).ok_or(crate::err::ENOMEM)
+    }
+
+    /// Insert a description. The [`DescriptionRoom`] is the caller's promise
+    /// that the heap can serve the node - and it is a *parameter* rather than
+    /// something this function takes, so a door that inserts cannot forget it
+    /// and the compiler is what enforces that.
+    pub(crate) fn vma_insert(&self, vma: Vma, _room: DescriptionRoom) {
         crate::sync::irq::with(|cs| self.vmas.borrow(cs).borrow_mut().insert(vma));
         self.record_peak();
     }
 
     /// Claim a run whose pages the caller has just placed, beside descriptions
     /// it must not rewrite. See [`VmaTable::insert_present`].
-    pub(crate) fn vma_insert_present(&self, vma: Vma) {
+    pub(crate) fn vma_insert_present(&self, vma: Vma, _room: DescriptionRoom) {
         crate::sync::irq::with(|cs| {
             self.vmas.borrow(cs).borrow_mut().insert_present(vma);
         });
         self.record_peak();
     }
 
-    pub(crate) fn vma_remove_range(&self, start: usize, end: usize) {
+    /// Take the range out of the table, given the split's room.
+    ///
+    /// The room is a **parameter** rather than something this method takes,
+    /// and that is the whole fix: a clip whose nodes could not be had would
+    /// leave the table describing a range whose frames are already gone, and a
+    /// stale description is a second free waiting to happen. So the facade
+    /// reserves before it releases anything and answers `ENOMEM` - Linux's own
+    /// answer for a `munmap` whose split the machine cannot afford - and the
+    /// compiler is what stops a new door from skipping the reservation.
+    pub(crate) fn vma_remove_range(&self, start: usize, end: usize, _room: DescriptionRoom) {
         crate::sync::irq::with(|cs| self.vmas.borrow(cs).borrow_mut().remove_range(start, end));
     }
 
     #[allow(dead_code)]
-    fn vma_take_range(&self, start: usize, end: usize) -> Vec<Vma> {
+    fn vma_take_range(&self, start: usize, end: usize, _room: DescriptionRoom) -> Vec<Vma> {
         crate::sync::irq::with(|cs| self.vmas.borrow(cs).borrow_mut().take_range(start, end))
     }
 
     /// Lift the descriptions out without touching their pages. See
     /// [`VmaTable::lift_range`].
-    pub(crate) fn vma_lift_range(&self, start: usize, end: usize) -> Vec<Vma> {
+    pub(crate) fn vma_lift_range(
+        &self,
+        start: usize,
+        end: usize,
+        _room: DescriptionRoom,
+    ) -> Vec<Vma> {
         crate::sync::irq::with(|cs| self.vmas.borrow(cs).borrow_mut().lift_range(start, end))
     }
 
-    pub(crate) fn vma_set_prot(&self, start: usize, end: usize, prot: MapFlags) {
+    pub(crate) fn vma_set_prot(
+        &self,
+        start: usize,
+        end: usize,
+        prot: MapFlags,
+        _room: DescriptionRoom,
+    ) {
         crate::sync::irq::with(|cs| self.vmas.borrow(cs).borrow_mut().set_prot(start, end, prot));
     }
 

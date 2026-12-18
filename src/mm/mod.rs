@@ -781,3 +781,15 @@ mod exhaustion_tests {
 pub(crate) fn description_room() -> Option<heap::DescriptionRoom> {
     heap::description_room()
 }
+
+/// Take room for `nodes` descriptions - one for an add, **two for a split** -
+/// or `None` when the machine cannot serve it right now.
+///
+/// The two-node case is what made this a defect rather than a nicety:
+/// `munmap`/`mprotect`/`mlock` cut a run in two at most, and the halves either
+/// side need their own nodes while the one they replace is taken out. Those
+/// doors reserved none of them until `docs/BUGS.md` BUG-013's second half.
+#[cfg(target_os = "none")]
+pub(crate) fn description_rooms(nodes: usize) -> Option<heap::DescriptionRoom> {
+    heap::description_rooms(nodes)
+}

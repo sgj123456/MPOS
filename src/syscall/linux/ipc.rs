@@ -855,7 +855,14 @@ pub fn handle_shmat(args: [usize; ARG_COUNT], _from_user: bool) -> isize {
         segment.perm().key as u32
     ));
     let object: alloc::sync::Arc<dyn crate::mm::vma::MappedObject> = segment.clone();
-    crate::sched::map_frames(base, len, prot, object, 0, true, Some(name));
+    // The description this `shmat` inserts needs its heap node, and the
+    // question is asked here rather than left to the infallible allocator
+    // (`docs/BUGS.md` BUG-013): `shmat` had no reservation at all before this.
+    let room = match crate::sched::reserve_description() {
+        Ok(room) => room,
+        Err(e) => return e,
+    };
+    crate::sched::map_frames(base, len, prot, object, 0, true, Some(name), room);
     segment.touch_attach(crate::sched::current_pid_number(), now_secs());
     base as isize
 }

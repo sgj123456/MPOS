@@ -5073,7 +5073,7 @@ fn handle_mmap_impl(args: [usize; ARG_COUNT]) -> isize {
     // by the same means: it *attempts* the description's allocation and answers
     // its failure (`docs/notes/` §8.0.6). Held until this call returns, so the
     // block is not handed to anything else in between.
-    let _description_room = match crate::mm::description_room() {
+    let description_room = match crate::mm::description_room() {
         Some(room) => room,
         None => return err::ENOMEM,
     };
@@ -5103,11 +5103,12 @@ fn handle_mmap_impl(args: [usize; ARG_COUNT]) -> isize {
                 0,
                 true,
                 Some(alloc::sync::Arc::from("/memfd: (deleted)")),
+                description_room,
             );
         }
         // Private anonymous memory: frames of the process's own, zero-filled on
         // first touch.
-        None => crate::sched::map_anon(base, len, mf),
+        None => crate::sched::map_anon(base, len, mf, description_room),
         // A node whose mapping *is* anonymous memory: `/dev/zero`, and nothing
         // else this kernel serves. It is asked before the `ENODEV` arm below,
         // because it is the one character device that arm must not refuse, and
@@ -5142,9 +5143,10 @@ fn handle_mmap_impl(args: [usize; ARG_COUNT]) -> isize {
                     0,
                     true,
                     Some(alloc::sync::Arc::from("/memfd: (deleted)")),
+                    description_room,
                 );
             } else {
-                crate::sched::map_anon_named(base, len, mf, name);
+                crate::sched::map_anon_named(base, len, mf, name, description_room);
             }
         }
         // A node that owns real pages: the mapping aliases them, and the page
@@ -5186,6 +5188,7 @@ fn handle_mmap_impl(args: [usize; ARG_COUNT]) -> isize {
                 offset,
                 shared,
                 name,
+                description_room,
             );
         }
         // A node with no storage behind it cannot be mapped at all, and the
@@ -5232,6 +5235,7 @@ fn handle_mmap_impl(args: [usize; ARG_COUNT]) -> isize {
                 offset,
                 false,
                 name,
+                description_room,
             );
         }
         // An ordinary file, shared or with no paging path: the bytes are read
@@ -5440,10 +5444,15 @@ fn handle_mremap_locked(args: [usize; ARG_COUNT]) -> isize {
             // The grown tail is fresh anonymous memory: the range is claimed
             // and its pages arrive as they are touched, which is the same
             // zeros the eager mapping used to hand over.
+            let room = match crate::sched::reserve_description() {
+                Ok(room) => room,
+                Err(e) => return e,
+            };
             crate::sched::map_anon(
                 old_addr + old,
                 new - old,
                 MapFlags::READ | MapFlags::WRITE | MapFlags::USER,
+                room,
             );
             return old_addr as isize;
         }
@@ -5480,7 +5489,34 @@ fn handle_mremap_locked(args: [usize; ARG_COUNT]) -> isize {
     // moves: the VMAs are what remember which object a page comes from, and a
     // range that arrived lazily at the old address must arrive lazily at the
     // new one rather than as somebody else's memory.
-    let taken = crate::sched::take_vmas(old_addr, old);
+    //
+    // Every node this move will need is reserved **here**, before a single
+    // description is lifted: the lift clips the source run (a split, so two
+    // nodes), each lifted description is reinserted with one of its own, and
+    // the grown tail is one more. Reserving after the lift - which a first
+    // draft of this fix did - let a refusal arrive with the pages already
+    // moved and the mapping described by nothing (`docs/BUGS.md` BUG-013).
+    let lifted = crate::sched::lift_count(old_addr, old);
+    let mut rooms = alloc::vec::Vec::new();
+    match crate::sched::reserve_split() {
+        Ok(room) => rooms.push(room),
+        Err(e) => return e,
+    }
+    for _ in 0..lifted + 1 {
+        match crate::sched::reserve_description() {
+            Ok(room) => rooms.push(room),
+            Err(e) => return e,
+        }
+    }
+    let mut rooms = rooms.into_iter();
+    let split_room = match rooms.next() {
+        Some(room) => room,
+        None => return err::ENOMEM,
+    };
+    let taken = match crate::sched::take_vmas(old_addr, old, split_room) {
+        Ok(taken) => taken,
+        Err(e) => return e,
+    };
     let delta = dest as isize - old_addr as isize;
     // The eagerly-mapped ranges travel with the pages: `take_vmas` returns none
     // for them (they carry no VMA), and a description left behind would hold
@@ -5504,18 +5540,30 @@ fn handle_mremap_locked(args: [usize; ARG_COUNT]) -> isize {
             return err::ENOMEM;
         }
     }
+    // The descriptions go back, each with the node reserved for it above -
+    // and the tail takes the last one. Nothing is asked for here, because
+    // everything this move needed was asked for before the first description
+    // left the table.
     for vma in taken {
+        let Some(room) = rooms.next() else {
+            return err::ENOMEM;
+        };
         crate::sched::insert_vma(
             vma.start.wrapping_add_signed(delta),
             vma.end.wrapping_add_signed(delta),
             vma.prot,
             vma.kind,
+            room,
         );
     }
+    let Some(room) = rooms.next() else {
+        return err::ENOMEM;
+    };
     crate::sched::map_anon(
         dest + old,
         new - old,
         MapFlags::READ | MapFlags::WRITE | MapFlags::USER,
+        room,
     );
     // The frames moved with the mapping, so this frees nothing.
     crate::sched::unmap_user(old_addr, old);

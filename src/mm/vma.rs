@@ -865,6 +865,18 @@ impl VmaTable {
         self.vmas.len()
     }
 
+    /// How many descriptions `[start, end)` would hand back to
+    /// [`VmaTable::lift_range`], read without taking anything out.
+    ///
+    /// `mremap`'s move reinserts every lifted description one at a time, and
+    /// each reinsert needs its own heap node - so the door has to know how
+    /// many it will ask for **before** it lifts a single one, or a refusal
+    /// arriving halfway leaves the mapping moved and described by nothing
+    /// (`docs/BUGS.md` BUG-013).
+    pub fn overlapping_len(&self, start: usize, end: usize) -> usize {
+        self.overlapping(start, end).count()
+    }
+
     /// Put `vma` down, taking its whole range: whatever a previous VMA held
     /// inside `[vma.start, vma.end)` is removed (and split where it only
     /// partly overlaps), exactly as `MAP_FIXED` replaces what it covers.

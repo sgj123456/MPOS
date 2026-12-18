@@ -458,25 +458,85 @@ pub(crate) const DESCRIPTION_NODE_BYTES: usize = 1024;
 /// to get: the only place this kernel can make Linux's "try the description
 /// allocation" an honest promise is *before* the insert, where a refusal can
 /// still become `-ENOMEM` (`docs/notes/` §8.0.6).
-pub(crate) struct DescriptionRoom(*mut u8);
+///
+/// **Two slots, because a split is the worst case.** [`VmaTable::split_out`]
+/// takes a description out and put *two* back at most - the halves either side
+/// of the hole - so the door that will split reserves for two where the door
+/// that adds a fresh run reserves for one. The bound is arithmetic, not a
+/// guess: a range has two ends, and clipping a description at both of them is
+/// the most one description can become.
+pub struct DescriptionRoom {
+    first: *mut u8,
+    /// The second slot, or null when only one was asked for.
+    second: *mut u8,
+}
+
+impl DescriptionRoom {
+    const LAYOUT: core::alloc::Layout = core::alloc::Layout::new::<[u8; DESCRIPTION_NODE_BYTES]>();
+}
 
 impl Drop for DescriptionRoom {
     fn drop(&mut self) {
-        let layout = core::alloc::Layout::from_size_align(DESCRIPTION_NODE_BYTES, 8)
-            .expect("the description's layout is not zero-sized");
-        // SAFETY: the pointer came from `alloc::alloc::alloc` with this exact
-        // layout in `description_room`, and this is the only place it is freed.
-        unsafe { alloc::alloc::dealloc(self.0, layout) };
+        // SAFETY: each non-null slot came from `alloc::alloc::alloc` with
+        // `Self::LAYOUT` in `description_rooms`, and this is the only place
+        // either is freed - the reservation owns both, and nothing else may
+        // name them.
+        unsafe {
+            if !self.first.is_null() {
+                alloc::alloc::dealloc(self.first, Self::LAYOUT);
+            }
+            if !self.second.is_null() {
+                alloc::alloc::dealloc(self.second, Self::LAYOUT);
+            }
+        }
     }
 }
 
 /// Take a node's worth of room, or answer `None` when the machine cannot serve
 /// one more description right now.
 pub(crate) fn description_room() -> Option<DescriptionRoom> {
-    let layout = core::alloc::Layout::from_size_align(DESCRIPTION_NODE_BYTES, 8)
-        .expect("the description's layout is not zero-sized");
-    // SAFETY: `alloc` answers a null pointer instead of aborting on failure -
+    description_rooms(1)
+}
+
+/// Take the room for `nodes` new descriptions - one for an add, **two for a
+/// split** - or answer `None` when the machine cannot serve it right now.
+///
+/// A **split** is why this takes a count: `munmap`, `mprotect`, `mlock` and
+/// `mremap` go through [`VmaTable::split_out`], which takes a description out
+/// and puts up to two back. Those doors reserved nothing at all until
+/// `docs/BUGS.md` BUG-013's second half, so a table that could not get a node
+/// reached the infallible allocator and stopped the machine - which is the
+/// one answer Linux never gives (`mprotect` a page at `max_map_count` succeeds,
+/// measured: `docs/notes/probes/probe-split-limit.c`).
+///
+/// The count is capped at two and a larger request is a **programming error**,
+/// not a refusal: a caller that believes it will insert three descriptions has
+/// mis-read the split, and answering `None` would turn that into an `ENOMEM`
+/// nobody could explain.
+pub(crate) fn description_rooms(nodes: usize) -> Option<DescriptionRoom> {
+    assert!(
+        nodes <= 2,
+        "a split inserts at most two descriptions ({nodes} asked)"
+    );
+    let layout = DescriptionRoom::LAYOUT;
+    // SAFETY: `alloc` answers a null pointer rather than aborting on failure -
     // that null IS the answer this function reports.
-    let block = unsafe { alloc::alloc::alloc(layout) };
-    (!block.is_null()).then_some(DescriptionRoom(block))
+    let first = unsafe { alloc::alloc::alloc(layout) };
+    if first.is_null() {
+        return None;
+    }
+    let second = if nodes == 2 {
+        // SAFETY: as above. A second slot that cannot be had releases the
+        // first, because a reservation is all-or-nothing: half a reservation
+        // is a promise the caller cannot keep.
+        let block = unsafe { alloc::alloc::alloc(layout) };
+        if block.is_null() {
+            unsafe { alloc::alloc::dealloc(first, layout) };
+            return None;
+        }
+        block
+    } else {
+        core::ptr::null_mut()
+    };
+    Some(DescriptionRoom { first, second })
 }

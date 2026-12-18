@@ -2160,3 +2160,99 @@ snapshot readers; `read`, `poll`/`epoll` and pty writers unsubscribe themselves.
 `t-pty` passes in the guest; the 100 000-byte probe is the counterfactual measurement above.
 Gate `build/gate-tty-wake.log`: host 1798/0, x86_64 `PASS 390 programs, 6 lanes, kunit 528/0`
 in 100 s, clippy within the ratchet, both kernel targets build, both fmt workspaces clean.
+
+### 8.0.52 The VMA description split reserved nothing, and a `mprotect` could reach the infallible allocator (BUG-013's first half, 2026-12-18)
+
+The `mmap` handler reserved one `BTreeMap` node before an insert, because a
+`BTreeMap::insert` cannot hand back the node it failed to get (`§8.0.6`). Every
+other door that rewrites the VMA table reserved **nothing**:
+
+* `munmap` / `mprotect` / `mlock` go through `VmaTable::split_out`, which takes
+  a description out and puts up to **two** back - the halves either side of a
+  hole in the middle of a run;
+* `mremap`'s move lifts the source descriptions and re-inserts them one at a
+  time;
+* `brk`'s shrink clips its tail, and its grow claims one description per gap;
+* `shmat` inserted a description with no reservation at all.
+
+So a table whose node could not be had reached the infallible allocator, and
+that answer is to stop the machine. Linux never gives it: measured on 7.3.6
+(`docs/notes/probes/probe-split-limit.c`), with `max_map_count` **reached**,
+`mprotect` of one page inside a two-page range answered `0`. A split is not an
+addition, so the ceiling does not charge for it - and a kernel that answered
+`ENOMEM` there, or stopped, would be wrong in a way no program can report.
+
+#### What the probe also measured
+
+`probe-split-limit.c` walks to the ceiling (1 048 576 descriptions on this
+host) and then splits a page at it: `mprotect` a one-page hole answered `0`.
+The sysctl itself is **not** namespaced, so the earlier draft that tried to
+lower it inside `unshare --map-root-user` was refused `EACCES` - a user
+namespace grants `CAP_SYS_ADMIN` over its own namespaces, not over the host's
+sysctl. The ceiling had to be walked to rather than set.
+
+#### The code
+
+* `heap::DescriptionRoom` now holds **two slots**, and `description_rooms(n)`
+  takes the count a split needs. The reservation is all-or-nothing: a second
+  slot that cannot be had releases the first, because half a reservation is a
+  promise the caller cannot keep.
+* `reserve_split()` at the `munmap`/`mprotect`/`mremap`/`brk` facades asks
+  **before** anything is released, and answers `ENOMEM` - Linux's own answer
+  for a `munmap` whose split the machine cannot describe. A clip whose nodes
+  could not be had after the frames were gone would leave the table describing
+  a freed range, which is a second free waiting to happen.
+* The room is a **parameter** on every mutating table door
+  (`vma_insert`, `vma_insert_present`, `vma_remove_range`, `vma_lift_range`,
+  `vma_set_prot`, `vma_take_range`). That is the design fix: a new door cannot
+  forget the reservation, because the compiler will not let it compile without
+  one. The pre-fix tree had no such parameter, so nothing enforced it.
+* `brk` needed a read-only plan first: it runs inside `with_table`, where an
+  allocation re-enters a borrowed table, so `brk_plan` answers what the call
+  will change (refuse / idle / shrink / grow with a gap count) and the
+  reservations are taken outside the borrow. `if let` on a decline and nothing
+  else: the body consumes exactly the rooms the plan promised.
+* `mremap`'s **move** took the reservations one at a time, right where each
+  reinsert happened - and that was wrong in the way this round exists to stop.
+  The lift comes first, the pages move second, the reinserts third, so a
+  refusal at the third step returned `ENOMEM` with the mapping's descriptions
+  already out of the table and its frames already at the new address: the
+  mapping would be described by nothing, at an address the next `mmap` could
+  hand out. Found by re-reading the diff before it was committed, not by a
+  test. The fix is that the door **counts first**: `VmaTable::overlapping_len`
+  (read under no mutation) says how many descriptions the lift will hand back,
+  and `mremap` reserves two for the split plus one per lifted description plus
+  one for the grown tail *before* it lifts a single one. `take_vmas` now takes
+  its room as a parameter, so the lift cannot quietly ask for its own after
+  the fact.
+
+#### Pins and what is review-only
+
+* Guest: `t-map-count-sysctl` gained a **split-at-the-ceiling** claim - a
+  three-page run, a `PROT_NONE` hole in the middle, while the table is at its
+  lowered ceiling. A hole at an *end* trims one description into one (no
+  second node), so a first draft that holed the first page was not a split and
+  stayed green under a refused-reservation counterfactual; the middle hole is
+  the shape that needs the pair.
+* Counterfactual: `protect_user_range` refusing the split (`return
+  Err(ENOMEM)`) reddens the claim - measured, the lane hung rather than
+  printing the summary, because the program's earlier claims had already
+  asked for a split.
+* **Review-only, and named:** the reservation's *failure* cannot be forced at
+  runtime - the machine allocator has no fail-on-demand knob, and `mm::heap`
+  is machine-compiled so a host test cannot reach `description_rooms`. The
+  guarantee is therefore structural (the parameter) and behavioural (the
+  ceiling claim), not a red-run. If a future change removes the parameter, the
+  compiler catches it; if it removes the reservation *inside* the facade, only
+  review does.
+
+#### The remainder of BUG-013
+
+The row stays open for the other user-steerable growth paths. A hand walk of
+the syscall layer this round found them already bounded: `semop` is capped at
+`SEMOPM` before `read_sembufs` (500), `semctl`'s `GETALL`/`SETALL` at `nsems`
+(`SEMMSL`), `msgrcv`'s payload at `queue.msgsize`, `getsockopt`'s id array at
+`collect_capacity`, `keyctl`'s payload at `MAX_PAYLOAD`, `setgroups` at
+`NGROUPS_MAX`, `userfaultfd`'s `UFFDIO_COPY` at one page (`copy_len_ok`), and
+`futex_waitv` at `WAITV_MAX`. What the walk found instead was the VMA table -
+the one store every one of those paths can reach indirectly.
