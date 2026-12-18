@@ -3275,12 +3275,20 @@ fn exit_code_word(status: i32) -> alloc::string::String {
 /// `shared` is the resident set's file-backed and shared half, folded by
 /// [`rss_split`] from the describing ranges and filled into the snapshot here,
 /// *outside* the task-table lock (the fold walks one `phys_for_virt` per
-/// resident page). `library` is zero on Linux itself and `dirty` is still a
-/// named gap - no dirty-page book exists - so those two print `0` the way a
-/// machine with none of them would honestly report. `data` used to print the
-/// resident count, which is not that question at all; a number that looked
-/// plausible is worse here than an honest zero, because `ps_mem` and `smem`
-/// fold these fields into a total (`docs/ROADMAP.md`, `docs/uapi/` Item 232).
+/// resident page). `data` used to print the resident count, which is not that
+/// question at all; a number that looked plausible is worse here than an honest
+/// zero, because `ps_mem` and `smem` fold these fields into a total
+/// (`docs/ROADMAP.md`, `docs/uapi/` Item 232).
+///
+/// **`dirty` printing `0` is not a gap - it is what Linux prints.** Measured
+/// on 7.3.6 (`docs/notes/probes/probe-page-books.c`), with 1 024 anonymous
+/// pages written, 1 024 pages written through a shared file mapping, and 1 024
+/// through a private copy-on-write mapping: `dirty` was `0` at every step, and
+/// `library` `0` throughout. The host's own kernel does not count this field,
+/// so a kernel that did would disagree with the reference on every process. A
+/// comment here called it "a named gap - no dirty-page book exists" until that
+/// measurement; the statement was about this tree, and the tree was right.
+///
 /// A zombie keeps the seven zeros: its address space is gone, so no fold runs.
 fn statm_line(pid: usize) -> Option<String> {
     let mut process = task(pid)?;

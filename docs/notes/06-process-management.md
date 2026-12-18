@@ -3040,3 +3040,70 @@ from A-C cannot be read as "a fault that always happens".
   of the process-global `RUN_PLANS` counter, and the new self-fixturing ext4 test
   plans runs in parallel with it. Measured before the lock: red once in three whole host
   runs; after it, three in three green.
+
+## §6.217 Two "named gaps" were not gaps, and one was a wrong number (2026-12-18)
+
+`docs/BUGS.md` round 3 named three rows that were to share one per-page
+cost/state record: `BUG-005` (`majflt` always `0`), `BUG-015` (`statm`'s
+`dirty` and `smaps`' dirty lines print `0`), and `BUG-014` (`pagemap`'s
+soft-dirty bit is always set). A probe was written before any code
+(`docs/notes/probes/probe-page-books.c`, Linux 7.3.6) and it settled all
+three - two of them in the direction of *the tree being right and the row
+being wrong*.
+
+### What the host answers
+
+| Question | Measured on 7.3.6 |
+|---|---|
+| `statm`'s field 7, `dirty`, with 1 024 anonymous pages written | **`0`** - before, during, after |
+| the same, with 1 024 pages written through a **shared file** mapping | **`0`** |
+| the same, with 1 024 pages written through a **private CoW** file mapping | **`0`** |
+| `statm`'s field 5, `library` | `0` at every step |
+| `majflt`, a page the cache already holds | **does not move** (minor moves by 1) |
+| `majflt`, a page read from the device | **moves by 1**; a re-touch of the same page later is minor again |
+| soft-dirty after `clear_refs` `4` | cleared; a later **write** sets it, a later **read** does not |
+
+The `majflt` rows were taken with `posix_fadvise(DONTNEED)` rather than
+`drop_caches` (which needs privilege a probe cannot have), and the pairing is
+what makes the reading a measurement rather than a guess: the same page, the
+same mapping, one fault from the device and one from the cache, one major and
+one minor.
+
+### What this changes about the rows
+
+* **`BUG-015` is not a missing book - the prose was wrong.** `dirty` reading
+  `0` is Linux's answer on a host with no swap and no writeback pressure; a
+  kernel that *counted* it would disagree with the reference. The doc comment
+  above `statm_line` called it "a named gap - no dirty-page book exists", which
+  is a statement about this tree presented as a statement about a promise. It
+  is corrected; the field stays `0`, and now for the measured reason.
+* **`BUG-015`'s `smaps` half is real, and it is a wrong number, not a zero.**
+  Linux's `smaps` splits a range's resident pages into `Shared_Clean`,
+  `Shared_Dirty`, `Private_Clean` and `Private_Dirty`; this kernel printed
+  `Private_Dirty: <rss>` for every range and `0` for the rest - measured on
+  the host, a read-in shared library page is `Shared_Clean: 172 kB,
+  Private_Dirty: 0`, where this tree would print `Private_Dirty: 172 kB`. That
+  is the same class as the `statm` `data` field §6.103 fixed: a plausible
+  number answering a different question. It is left open as its own row
+  (`BUG-110`), because closing it needs the *dirty* half (which page was
+  written) and the shared/private split at per-page granularity.
+* **`BUG-014` is real and has a mechanism**: `pagemap_entry` sets
+  `PAGEMAP_SOFT_DIRTY` unconditionally for every page inside a VMA, and there
+  is no `clear_refs` node at all in the tree, so the "accepted and no bit
+  moved" premise of the row was wrong too - a write to it is `ENOENT` because
+  the file does not exist. Closing it needs a per-page write-record (which is
+  exactly what the `smaps` split above needs too), plus the node.
+* **`BUG-005` is real**: a page filled from the device and one served from the
+  block cache are different faults on Linux, and this tree counts both as
+  minor because `MappedObject::page_at` answers only "here is a frame". Its
+  mechanism is the same missing per-page cost record.
+
+### The rule
+
+*A "named gap" is a claim about a promise, and it has to be measured like one.*
+
+Three rows in the registry said "we do not serve X" and one of them was a
+statement about a promise that the reference host does not make either - so
+the tree was right and the row was the defect. The fix for that kind of row
+is a probe and a corrected sentence, not a feature: writing the feature would
+have made this kernel *diverge* from Linux while looking more complete.
